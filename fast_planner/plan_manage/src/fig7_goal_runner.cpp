@@ -219,7 +219,6 @@ class Fig7GoalRunner {
   enum ExecutionState {
     RESETTING_ROUTE,
     FOLLOW_MISSION,
-    SETTLE_FOR_READY,
     GO_TO_READY,
     EXECUTE_TOUCH,
     STOP_AFTER_CONTACT,
@@ -515,19 +514,21 @@ class Fig7GoalRunner {
     selected.data = candidate_id;
     active_candidate_pub_.publish(selected);
 
-    // Do not ask Fast-Planner to reverse directly from the old mission
-    // spline toward the ready pose. That spline still carries the velocity
-    // used to cross the candidate and produced a large loop at the state
-    // boundary. Freeze planning and truncate execution first; after measured
-    // odometry has settled, GO_TO_READY is generated as a fresh trajectory.
+    // Freeze the planner first so the ready goal cannot trigger a REPLAN_TRAJ
+    // seeded from the old mission spline, which would loop back toward the
+    // pane. The mission spline itself is deliberately NOT truncated: the fresh
+    // trajectory to the ready pose is generated from measured odometry and
+    // replaces it C2-continuously, so the vehicle decelerates toward the ready
+    // pose instead of braking to a full stop mid-flight. The ready goal and
+    // the unpause are deferred to the next timer tick so the FSM has already
+    // processed the pause before either arrives.
     publishPlanningPause(true);
-    std_msgs::Empty stop;
-    replan_pub_.publish(stop);
-    state_ = SETTLE_FOR_READY;
+    ready_goal_pending_ = true;
+    state_ = GO_TO_READY;
     state_enter_time_ = ros::Time::now();
     reached_since_ = ros::Time(0);
-    ROS_INFO("[proposed] trajectory intersects candidate %d; braking before "
-             "the ready-pose plan", candidate_id);
+    ROS_INFO("[proposed] trajectory intersects candidate %d; planning ready "
+             "pose from measured odometry", candidate_id);
   }
 
   void publishTouchTrajectory() {
@@ -730,15 +731,6 @@ class Fig7GoalRunner {
                            const double seconds) {
     if (distance(current_, target) > tolerance ||
         current_speed_ > speed_limit) {
-      reached_since_ = ros::Time(0);
-      return false;
-    }
-    if (reached_since_.isZero()) reached_since_ = ros::Time::now();
-    return (ros::Time::now() - reached_since_).toSec() >= seconds;
-  }
-
-  bool motionSettledFor(const double seconds) {
-    if (current_speed_ > touch_handoff_speed_) {
       reached_since_ = ros::Time(0);
       return false;
     }
@@ -978,6 +970,19 @@ class Fig7GoalRunner {
       return;
     }
 
+    // The ready goal and unpause are published one timer tick after the
+    // pause from beginActiveTouch, so the FSM has processed the freeze before
+    // either arrives. Unpausing then forces GEN_NEW_TRAJ, whose start position
+    // and velocity come directly from latest odometry instead of the
+    // interrupted mission spline.
+    if (ready_goal_pending_) {
+      ready_goal_pending_ = false;
+      publishPoseGoal(active_ready_, "touch ready");
+      publishPlanningPause(false);
+      ROS_INFO("[proposed] ready pose target sent; replanning from measured "
+               "odometry");
+    }
+
     if (method_ == "proposed" && state_ == FOLLOW_MISSION &&
         mission_path_pending_check_ && !candidates_.empty()) {
       mission_path_pending_check_ = false;
@@ -991,21 +996,9 @@ class Fig7GoalRunner {
       beginPassiveRetreat(pending_passive_candidate_id_);
     }
 
-    if (state_ == SETTLE_FOR_READY &&
-        motionSettledFor(touch_handoff_stable_time_)) {
-      // The FSM is still paused when the ready goal is stored. Unpausing then
-      // forces GEN_NEW_TRAJ, whose start position and velocity come directly
-      // from latest odometry instead of the interrupted mission spline.
-      publishPoseGoal(active_ready_, "touch ready");
-      state_ = GO_TO_READY;
-      state_enter_time_ = ros::Time::now();
-      reached_since_ = ros::Time(0);
-      publishPlanningPause(false);
-      ROS_INFO("[proposed] vehicle settled at %.3f m/s; planning ready pose "
-               "from measured odometry", current_speed_);
-    } else if (state_ == GO_TO_READY &&
-               reachedForWithSpeed(active_ready_, touch_ready_tolerance_,
-                                   touch_handoff_speed_, 0.35)) {
+    if (state_ == GO_TO_READY &&
+        reachedForWithSpeed(active_ready_, touch_ready_tolerance_,
+                            touch_speed_, touch_handoff_stable_time_)) {
       publishTouchTrajectory();
       reached_since_ = ros::Time(0);
     } else if (state_ == EXECUTE_TOUCH) {
@@ -1076,7 +1069,6 @@ class Fig7GoalRunner {
     switch (state_) {
       case RESETTING_ROUTE: return "route reset";
       case FOLLOW_MISSION: return "mission";
-      case SETTLE_FOR_READY: return "touch braking";
       case GO_TO_READY: return "ready";
       case EXECUTE_TOUCH: return "touch";
       case STOP_AFTER_CONTACT: return "contact";
@@ -1306,6 +1298,7 @@ class Fig7GoalRunner {
   bool have_odom_ = false;
   bool goal_sent_ = false;
   bool mission_path_pending_check_ = false;
+  bool ready_goal_pending_ = false;
   bool active_result_received_ = false;
   bool active_result_is_glass_ = false;
   bool geometric_detector_enabled_ = false;

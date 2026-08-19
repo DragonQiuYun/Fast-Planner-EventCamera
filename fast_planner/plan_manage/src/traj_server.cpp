@@ -93,8 +93,10 @@ struct QuinticMotion {
   double target_yaw = 0.0;
 };
 
-QuinticMotion active_touch_motion_, recovery_brake_motion_, recovery_motion_;
+QuinticMotion active_touch_motion_, active_touch_brake_motion_,
+    recovery_brake_motion_, recovery_motion_;
 double recovery_total_duration_ = 0.0;
+bool active_touch_in_brake_ = false;
 
 // yaw control
 double last_yaw_;
@@ -191,14 +193,12 @@ void initializeQuinticMotion(
   motion.target_yaw = yaw1;
 }
 
-void buildQuinticMotion(QuinticMotion& motion,
-                        const Eigen::Vector3d& requested_target,
-                        const double requested_yaw, const double max_speed,
-                        const double max_acc, const char* label) {
-  Eigen::Vector3d p0, v0, a0;
-  double yaw0, yaw_rate0;
-  currentCommandState(p0, v0, a0, yaw0, yaw_rate0);
-
+void buildQuinticMotionFromState(
+    QuinticMotion& motion, const Eigen::Vector3d& p0,
+    const Eigen::Vector3d& v0, const Eigen::Vector3d& a0,
+    const double yaw0, const double yaw_rate0,
+    const Eigen::Vector3d& requested_target, const double requested_yaw,
+    const double max_speed, const double max_acc, const char* label) {
   const double speed_limit = std::max(max_speed, 1.05 * v0.norm());
   const double acc_limit = std::max(max_acc, 1.05 * a0.norm());
   double duration = std::max(
@@ -231,6 +231,63 @@ void buildQuinticMotion(QuinticMotion& motion,
            "v=(%.3f, %.3f, %.3f), a=(%.3f, %.3f, %.3f), duration %.2f s",
            label, p0.x(), p0.y(), p0.z(), v0.x(), v0.y(), v0.z(),
            a0.x(), a0.y(), a0.z(), duration);
+}
+
+void buildQuinticMotion(QuinticMotion& motion,
+                        const Eigen::Vector3d& requested_target,
+                        const double requested_yaw, const double max_speed,
+                        const double max_acc, const char* label) {
+  Eigen::Vector3d p0, v0, a0;
+  double yaw0, yaw_rate0;
+  currentCommandState(p0, v0, a0, yaw0, yaw_rate0);
+  buildQuinticMotionFromState(motion, p0, v0, a0, yaw0, yaw_rate0,
+                              requested_target, requested_yaw, max_speed,
+                              max_acc, label);
+}
+
+// A side approach reaches the ready pose with a residual tangential velocity
+// (up to the handoff speed).  A single long minimum-jerk curve straight to the
+// far touch end would carry that sideways drift through the pane for many
+// seconds.  This short C2 brake settles the vehicle at the ready pose first;
+// the straight touch is then built from this near-hover state.
+void buildTouchBrakeMotion(QuinticMotion& brake_motion,
+                           const Eigen::Vector3d& touch_target,
+                           const double touch_yaw) {
+  Eigen::Vector3d p0, v0, a0;
+  double yaw0, yaw_rate0;
+  currentCommandState(p0, v0, a0, yaw0, yaw_rate0);
+
+  double brake_duration = std::max(
+      0.35, std::min(1.20, 1.6 * v0.norm() /
+                               std::max(0.05, direct_motion_max_acc_)));
+  Eigen::Vector3d brake_target;
+  for (int iteration = 0; iteration < 6; ++iteration) {
+    brake_target = p0 + 0.5 * brake_duration * v0 +
+                   (brake_duration * brake_duration / 12.0) * a0;
+    initializeQuinticMotion(brake_motion, p0, v0, a0, brake_target, yaw0,
+                            yaw_rate0, touch_yaw, brake_duration);
+
+    double peak_acc = 0.0;
+    for (int sample = 0; sample <= 100; ++sample) {
+      Eigen::Vector3d p, v, a;
+      evaluateQuintic(brake_motion.position_coeff,
+                      brake_duration * static_cast<double>(sample) / 100.0,
+                      p, v, a);
+      peak_acc = std::max(peak_acc, a.norm());
+    }
+    const double scale =
+        sqrt(peak_acc / std::max(0.05, direct_motion_max_acc_));
+    if (!std::isfinite(scale) || scale <= 1.001) break;
+    brake_duration *= std::min(1.5, 1.03 * scale);
+  }
+  brake_target = p0 + 0.5 * brake_duration * v0 +
+                 (brake_duration * brake_duration / 12.0) * a0;
+  initializeQuinticMotion(brake_motion, p0, v0, a0, brake_target, yaw0,
+                          yaw_rate0, touch_yaw, brake_duration);
+  ROS_INFO("[active touch] C2 brake %.2f s to (%.3f, %.3f, %.3f); "
+           "then straight touch at <= %.2f m/s",
+           brake_duration, brake_target.x(), brake_target.y(),
+           brake_target.z(), active_touch_speed_);
 }
 
 void evaluateYaw(const QuinticMotion& motion, const double time,
@@ -440,11 +497,21 @@ void activeTouchTargetCallback(
   const double target_yaw = atan2(
       2.0 * (q.w * q.z + q.x * q.y),
       1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-  buildQuinticMotion(active_touch_motion_, target, target_yaw,
-                     active_touch_speed_, direct_motion_max_acc_,
-                     "active touch");
+
+  // The handoff fires as soon as the vehicle is near the ready pose, even if
+  // it is still moving tangentially (e.g. approaching from the side).  Cancel
+  // that residual velocity with a short C2 brake before starting the straight
+  // touch, so the pane-normal motion does not inherit a sideways drift.
+  buildTouchBrakeMotion(active_touch_brake_motion_, target, target_yaw);
+  const Eigen::Vector3d brake_target = active_touch_brake_motion_.target;
+  buildQuinticMotionFromState(
+      active_touch_motion_, brake_target, Eigen::Vector3d::Zero(),
+      Eigen::Vector3d::Zero(), active_touch_brake_motion_.target_yaw, 0.0,
+      target, target_yaw, active_touch_speed_, direct_motion_max_acc_,
+      "active touch");
   active_touch_override_ = true;
   active_touch_moving_ = true;
+  active_touch_in_brake_ = true;
   touch_waiting_for_new_plan_ = false;
   ROS_INFO("[active touch] target accepted; mission splines locked");
 }
@@ -537,6 +604,7 @@ void recoveryTargetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
   // now has exclusive command priority until a post-retreat plan is received.
   active_touch_override_ = false;
   active_touch_moving_ = false;
+  active_touch_in_brake_ = false;
   touch_waiting_for_new_plan_ = false;
   recovery_override_ = true;
   recovery_moving_ = true;
@@ -573,6 +641,7 @@ void routeResetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
   recovery_waiting_for_new_plan_ = false;
   active_touch_override_ = false;
   active_touch_moving_ = false;
+  active_touch_in_brake_ = false;
   touch_waiting_for_new_plan_ = false;
   route_reset_override_ = true;
   route_reset_waiting_for_new_plan_ = false;
@@ -665,14 +734,32 @@ void cmdCallback(const ros::TimerEvent& e) {
   } else if (active_touch_override_) {
     const double elapsed =
         (time_now - active_touch_motion_.start_time).toSec();
-    const double sample_time = active_touch_moving_
-        ? std::max(0.0, std::min(elapsed, active_touch_motion_.duration))
-        : active_touch_motion_.duration;
-    evaluateQuintic(active_touch_motion_.position_coeff, sample_time,
-                    pos, vel, acc);
-    evaluateYaw(active_touch_motion_, sample_time, yaw, yawdot);
+    if (active_touch_in_brake_ &&
+        elapsed < active_touch_brake_motion_.duration) {
+      const double sample_time =
+          std::max(0.0, std::min(elapsed,
+                                 active_touch_brake_motion_.duration));
+      evaluateQuintic(active_touch_brake_motion_.position_coeff,
+                      sample_time, pos, vel, acc);
+      evaluateYaw(active_touch_brake_motion_, sample_time, yaw, yawdot);
+      if (elapsed >= active_touch_brake_motion_.duration)
+        active_touch_in_brake_ = false;
+    } else {
+      active_touch_in_brake_ = false;
+      const double touch_elapsed =
+          elapsed - active_touch_brake_motion_.duration;
+      const double sample_time = active_touch_moving_
+          ? std::max(0.0, std::min(touch_elapsed,
+                                   active_touch_motion_.duration))
+          : active_touch_motion_.duration;
+      evaluateQuintic(active_touch_motion_.position_coeff, sample_time,
+                      pos, vel, acc);
+      evaluateYaw(active_touch_motion_, sample_time, yaw, yawdot);
+      if (elapsed >=
+          active_touch_brake_motion_.duration + active_touch_motion_.duration)
+        active_touch_moving_ = false;
+    }
     pos_f = active_touch_motion_.target;
-    if (elapsed >= active_touch_motion_.duration) active_touch_moving_ = false;
   } else if (t_cur < traj_duration_ && t_cur >= 0.0) {
     pos = traj_[0].evaluateDeBoorT(t_cur);
     vel = traj_[1].evaluateDeBoorT(t_cur);
