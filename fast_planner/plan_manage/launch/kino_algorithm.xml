@@ -15,6 +15,16 @@
 
   <arg name="max_vel"/>
   <arg name="max_acc"/>
+  <arg name="min_ray_length" default="0.5"/>
+  <arg name="obstacles_inflation" default="0.099"/>
+  <arg name="ground_height" default="-1.0"/>
+  <arg name="virtual_ceil_height" default="2.5"/>
+  <arg name="use_global_guide" default="false"/>
+  <arg name="lock_cruise_altitude" default="false"/>
+  <arg name="control_points_distance" default="0.5"/>
+  <arg name="optimization_control_point_bound" default="10.0"/>
+  <arg name="trajectory_fit_clearance" default="0.0"/>
+  <arg name="contact_fit_fallback_enabled" default="false"/>
 
   <arg name="point_num"/>
   <arg name="point0_x"/>
@@ -34,6 +44,7 @@
     <remap from="/odom_world" to="$(arg odometry_topic)"/>
     <remap from="/sdf_map/odom" to="$(arg odometry_topic)"/>
     <remap from="/sdf_map/cloud" to="$(arg cloud_topic)"/>
+    <remap from="/sdf_map/semantic_cloud" to="/fig7/occupied_surfaces"/>
     <remap from = "/sdf_map/pose"   to = "$(arg camera_pose_topic)"/> 
     <remap from = "/sdf_map/depth" to = "$(arg depth_topic)"/>
 
@@ -43,7 +54,13 @@
     <!-- planning fsm -->
     <param name="fsm/flight_type" value="$(arg flight_type)" type="int"/>
     <param name="fsm/thresh_replan" value="1.5" type="double"/>
-    <param name="fsm/thresh_no_replan" value="2.0" type="double"/>
+    <!-- Continue refreshing the trajectory until genuinely close to the goal,
+         instead of executing a stale local segment for the final 2 metres. -->
+    <param name="fsm/thresh_no_replan" value="0.5" type="double"/>
+    <!-- Only contact_based/proposed may restart a segment from measured
+         odometry after an external recovery action. -->
+    <param name="fsm/external_recovery_enabled"
+           value="$(arg contact_fit_fallback_enabled)" type="bool"/>
 
     <param name="fsm/waypoint_num" value="$(arg point_num)" type="int"/>
     <param name="fsm/waypoint0_x" value="$(arg point0_x)" type="double"/>
@@ -63,10 +80,10 @@
     <param name="sdf_map/local_update_range_x"  value="5.5" /> 
     <param name="sdf_map/local_update_range_y"  value="5.5" /> 
     <param name="sdf_map/local_update_range_z"  value="4.5" /> 
-    <param name="sdf_map/obstacles_inflation"     value="0.099" /> 
+    <param name="sdf_map/obstacles_inflation" value="$(arg obstacles_inflation)"/>
     <param name="sdf_map/local_bound_inflate"    value="0.0"/>
     <param name="sdf_map/local_map_margin" value="50"/>
-    <param name="sdf_map/ground_height"        value="-1.0"/>
+    <param name="sdf_map/ground_height" value="$(arg ground_height)"/>
     <!-- camera parameter -->
     <param name="sdf_map/cx" value="$(arg cx)"/>
     <param name="sdf_map/cy" value="$(arg cy)"/>
@@ -86,12 +103,12 @@
     <param name="sdf_map/p_min"  value="0.12"/>
     <param name="sdf_map/p_max"  value="0.90"/>
     <param name="sdf_map/p_occ"  value="0.80"/>
-    <param name="sdf_map/min_ray_length" value="0.5"/>
+    <param name="sdf_map/min_ray_length" value="$(arg min_ray_length)"/>
     <param name="sdf_map/max_ray_length" value="4.5"/>
 
     <param name="sdf_map/esdf_slice_height" value="0.3"/>
-    <param name="sdf_map/visualization_truncate_height"   value="2.49"/>
-    <param name="sdf_map/virtual_ceil_height"   value="2.5"/>
+    <param name="sdf_map/visualization_truncate_height" value="2.70"/>
+    <param name="sdf_map/virtual_ceil_height" value="$(arg virtual_ceil_height)"/>
     <param name="sdf_map/show_occ_time"  value="false"/>
     <param name="sdf_map/show_esdf_time" value="false"/>
     <param name="sdf_map/pose_type"     value="1"/>  
@@ -104,12 +121,25 @@
     <param name="manager/dynamic_environment" value="0" type="int"/>
     <param name="manager/local_segment_length" value="6.0" type="double"/>
     <param name="manager/clearance_threshold" value="0.2" type="double"/>
-    <param name="manager/control_points_distance" value="0.5" type="double"/>
+    <param name="manager/control_points_distance"
+           value="$(arg control_points_distance)" type="double"/>
 
-    <param name="manager/use_geometric_path" value="false" type="bool"/>
+    <!-- Full-map A* supplies a receding-horizon guide to Kinodynamic A*; it
+         does not create extra navigation goals. -->
+    <param name="manager/use_geometric_path" value="$(arg use_global_guide)" type="bool"/>
     <param name="manager/use_kinodynamic_path" value="true" type="bool"/>
     <param name="manager/use_topo_path" value="false" type="bool"/>
     <param name="manager/use_optimization" value="true" type="bool"/>
+    <param name="manager/lock_cruise_altitude" value="$(arg lock_cruise_altitude)" type="bool"/>
+    <param name="manager/contact_fit_fallback_enabled"
+           value="$(arg contact_fit_fallback_enabled)" type="bool"/>
+
+  <!-- full-map geometric path searching -->
+    <param name="astar/resolution_astar" value="0.2" type="double"/>
+    <param name="astar/time_resolution" value="1.0" type="double"/>
+    <param name="astar/lambda_heu" value="1.0" type="double"/>
+    <param name="astar/margin" value="0.0" type="double"/>
+    <param name="astar/allocate_num" value="200000" type="int"/>
 
   <!-- kinodynamic path searching -->
     <param name="search/max_tau" value="0.6" type="double"/>
@@ -119,6 +149,8 @@
     <param name="search/w_time" value="10.0" type="double"/>
     <param name="search/horizon" value="7.0" type="double"/>
     <param name="search/lambda_heu" value="5.0" type="double"/>
+    <param name="search/trajectory_fit_clearance"
+           value="$(arg trajectory_fit_clearance)" type="double"/>
     <param name="search/resolution_astar" value="0.1" type="double"/>
     <param name="search/time_resolution" value="0.8" type="double"/>
     <param name="search/margin" value="0.2" type="double"/>
@@ -134,6 +166,10 @@
     <param name="optimization/dist0" value="0.4" type="double"/>
     <param name="optimization/max_vel" value="$(arg max_vel)" type="double"/>
     <param name="optimization/max_acc" value="$(arg max_acc)" type="double"/>
+    <param name="optimization/lock_cruise_altitude"
+           value="$(arg lock_cruise_altitude)" type="bool"/>
+    <param name="optimization/control_point_bound"
+           value="$(arg optimization_control_point_bound)" type="double"/>
 
     <param name="optimization/algorithm1" value="15" type="int"/>
     <param name="optimization/algorithm2" value="11" type="int"/>

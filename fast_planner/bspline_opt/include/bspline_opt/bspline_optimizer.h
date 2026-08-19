@@ -107,6 +107,8 @@ private:
                                   //
   double dist0_;                  // safe distance
   double max_vel_, max_acc_;      // dynamic limits
+  bool   lock_cruise_altitude_;   // keep optimized z control points fixed
+  double control_point_bound_;    // maximum per-axis movement from initial fit
   double visib_min_;              // threshold of visibility
   double wnl_;                    //
   double dlmin_;                  //

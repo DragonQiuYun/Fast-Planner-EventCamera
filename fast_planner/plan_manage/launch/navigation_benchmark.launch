@@ -1,0 +1,110 @@
+<launch>
+  <!-- Allowed methods: non_contact, contact_based, proposed. -->
+  <arg name="method" default="proposed"/>
+  <!-- 0: run routes 1, 2 and 3 in sequence; 1/2/3: run only that route. -->
+  <arg name="route_id" default="0"/>
+  <arg name="map_seed" default="7"/>
+  <arg name="max_vel" default="0.8"/>
+  <arg name="max_acc" default="0.8"/>
+  <arg name="max_contact_attempts" default="3"/>
+  <arg name="drone_collision_box_size" default="1.00"/>
+  <arg name="touch_speed" default="0.20"/>
+  <arg name="contact_recovery_enabled" default="false"/>
+  <arg name="contact_recovery_speed" default="0.12"/>
+  <arg name="passive_retreat_distance" default="0.75"/>
+  <!-- Reserve room for the cubic B-spline to round a safe kinodynamic path
+       corner. This does not change the displayed map or vehicle model. -->
+  <arg name="trajectory_fit_clearance" default="0.10"/>
+
+  <include file="$(find plan_manage)/launch/kino_replan.launch">
+    <!-- Use simulator ground-truth odometry consistently for planning,
+         collision handling, the vehicle marker and the start marker. -->
+    <arg name="odom_topic" value="/visual_slam/odom"/>
+    <arg name="benchmark_method" value="$(arg method)"/>
+    <arg name="map_seed" value="$(arg map_seed)"/>
+    <arg name="random_start" value="true"/>
+    <arg name="max_vel" value="$(arg max_vel)"/>
+    <arg name="max_acc" value="$(arg max_acc)"/>
+    <arg name="min_ray_length" value="0.1"/>
+    <!-- Cover the quadrotor body plus a small trajectory-tracking margin. -->
+    <arg name="obstacles_inflation" value="0.25"/>
+    <arg name="ground_height" value="0.0"/>
+    <arg name="virtual_ceil_height" value="2.35"/>
+    <arg name="use_global_guide" value="true"/>
+    <arg name="lock_cruise_altitude" value="true"/>
+    <!-- Keep Fast-Planner's original 0.5 m B-spline density.  Collision
+         validation below the planner rejects corner cutting, while the
+         original spacing avoids fitting voxel-scale steering changes. -->
+    <arg name="control_points_distance" value="0.50"/>
+    <!-- Keep the soft optimizer near the collision-free A* fit.  The stock
+         +/-10 m box is much larger than an indoor room and permits loops. -->
+    <arg name="optimization_control_point_bound" value="0.80"/>
+    <arg name="trajectory_fit_clearance"
+         value="$(arg trajectory_fit_clearance)"/>
+    <!-- The benchmark runner sends a latched nav_msgs/Path directly to the planner. -->
+    <arg name="use_waypoint_generator" value="false"/>
+    <!-- The contact modes check a conservative vehicle cube against real
+         panes; no physical impact from the dynamics simulator is required. -->
+    <arg name="max_contact_attempts" value="$(arg max_contact_attempts)"/>
+    <!-- Keep one passive confirmation local even after 0.25 m body inflation. -->
+    <arg name="contact_patch_size" value="0.10"/>
+    <arg name="contact_safety_margin" value="0.25"/>
+    <arg name="contact_recovery_enabled"
+         value="$(arg contact_recovery_enabled)"/>
+    <arg name="contact_recovery_speed"
+         value="$(arg contact_recovery_speed)"/>
+    <arg name="active_touch_speed" value="$(arg touch_speed)"/>
+    <arg name="direct_motion_max_acc" value="0.40"/>
+    <!-- Benchmark modes manage glass occupancy dynamically. -->
+    <arg name="glass_detectable" value="false"/>
+  </include>
+
+  <node pkg="plan_manage" name="navigation_goal_runner" type="fig7_goal_runner"
+        output="screen" required="true">
+    <param name="method" value="$(arg method)"/>
+    <param name="route_id" value="$(arg route_id)"/>
+    <!-- Consumed by contact_based and proposed; non_contact never enables
+         the runner-owned geometric detector. -->
+    <param name="drone_collision_box_size"
+           value="$(arg drone_collision_box_size)"/>
+    <param name="odom_topic" value="/visual_slam/odom"/>
+    <param name="random_seed" value="$(arg map_seed)"/>
+    <param name="start_x_min" value="5.8"/>
+    <param name="start_x_max" value="6.4"/>
+    <param name="start_y_min" value="-6.4"/>
+    <param name="start_y_max" value="-5.8"/>
+    <!-- Top-view upper-right corner, with clearance from the outer walls. -->
+    <param name="goal_x_min" value="6.4"/>
+    <param name="goal_x_max" value="6.9"/>
+    <param name="goal_y_min" value="6.4"/>
+    <param name="goal_y_max" value="6.9"/>
+    <!-- Route 2: lower-right to upper-middle (the red cross). -->
+    <param name="route2_start_x" value="4.65"/>
+    <param name="route2_start_y" value="-6.15"/>
+    <param name="route2_goal_x" value="0.05"/>
+    <param name="route2_goal_y" value="6.25"/>
+    <!-- Route 3: lower-middle to upper-left (the red point). -->
+    <param name="route3_start_x" value="1.85"/>
+    <param name="route3_start_y" value="-6.15"/>
+    <param name="route3_goal_x" value="-6.45"/>
+    <param name="route3_goal_y" value="6.25"/>
+    <!-- Publish as soon as valid z=1 odometry is available. -->
+    <!-- Stabilize the controller at the measured start before planning. -->
+    <param name="start_delay" value="2.0"/>
+    <param name="goal_tolerance" value="0.45"/>
+    <param name="touch_ready_distance" value="1.0"/>
+    <param name="touch_end_distance" value="1.0"/>
+    <param name="touch_speed" value="$(arg touch_speed)"/>
+    <!-- Proposed action handoff: stop the interrupted mission spline and
+         require a measured near-hover state before ready/touch execution. -->
+    <param name="touch_handoff_speed" value="0.05"/>
+    <param name="touch_handoff_stable_time" value="0.35"/>
+    <param name="touch_ready_tolerance" value="0.06"/>
+    <!-- Collision recovery: leave the 0.60 m latch radius before A* is
+         allowed to resume, so one contact cannot retrigger immediately. -->
+    <param name="passive_retreat_distance"
+           value="$(arg passive_retreat_distance)"/>
+    <param name="passive_release_distance" value="0.60"/>
+    <param name="passive_retreat_speed" value="0.12"/>
+  </node>
+</launch>

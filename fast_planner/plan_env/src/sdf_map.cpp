@@ -109,6 +109,7 @@ void SDFMap::initMap(ros::NodeHandle& nh) {
   md_.occupancy_buffer_ = vector<double>(buffer_size, mp_.clamp_min_log_ - mp_.unknown_flag_);
   md_.occupancy_buffer_neg = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
+  semantic_occupancy_buffer_ = vector<char>(buffer_size, 0);
 
   md_.distance_buffer_ = vector<double>(buffer_size, 10000);
   md_.distance_buffer_neg_ = vector<double>(buffer_size, 10000);
@@ -150,6 +151,10 @@ void SDFMap::initMap(ros::NodeHandle& nh) {
 
   indep_cloud_sub_ =
       node_.subscribe<sensor_msgs::PointCloud2>("/sdf_map/cloud", 10, &SDFMap::cloudCallback, this);
+  semantic_cloud_sub_ = node_.subscribe<sensor_msgs::PointCloud2>(
+      "/sdf_map/semantic_cloud", 1, &SDFMap::semanticCloudCallback, this);
+  route_reset_sub_ = node_.subscribe<geometry_msgs::PoseStamped>(
+      "/route/reset_pose", 1, &SDFMap::routeResetCallback, this);
   indep_odom_sub_ =
       node_.subscribe<nav_msgs::Odometry>("/sdf_map/odom", 10, &SDFMap::odomCallback, this);
 
@@ -164,6 +169,13 @@ void SDFMap::initMap(ros::NodeHandle& nh) {
 
   unknown_pub_ = node_.advertise<sensor_msgs::PointCloud2>("/sdf_map/unknown", 10);
   depth_pub_ = node_.advertise<sensor_msgs::PointCloud2>("/sdf_map/depth_cloud", 10);
+  // This is both the FSM replan request and the runner's acknowledgement that
+  // semantic occupancy has reached the ESDF.  Latching prevents a harmless
+  // subscriber scheduling race from losing the commit acknowledgement.
+  semantic_replan_pub_ =
+      node_.advertise<std_msgs::Empty>("/fig7/replan_request", 10, true);
+  route_map_ready_pub_ =
+      node_.advertise<std_msgs::Empty>("/route/map_ready", 1, true);
 
   md_.occ_need_update_ = false;
   md_.local_updated_ = false;
@@ -752,14 +764,8 @@ void SDFMap::clearAndInflateLocalMap() {
         }
       }
 
-  // add virtual ceiling to limit flight height
-  if (mp_.virtual_ceil_height_ > -0.5) {
-    int ceil_id = floor((mp_.virtual_ceil_height_ - mp_.map_origin_(2)) * mp_.resolution_inv_);
-    for (int x = md_.local_bound_min_(0); x <= md_.local_bound_max_(0); ++x)
-      for (int y = md_.local_bound_min_(1); y <= md_.local_bound_max_(1); ++y) {
-        md_.occupancy_buffer_inflate_[toAddress(x, y, ceil_id)] = 1;
-      }
-  }
+  // Flight-height limits are checked analytically in getInflateOccupancy()
+  // and getDistance(); do not inject a visible ceiling into the occupancy map.
 }
 
 void SDFMap::visCallback(const ros::TimerEvent& /*event*/) {
@@ -817,6 +823,20 @@ void SDFMap::updateESDFCallback(const ros::TimerEvent& /*event*/) {
              md_.esdf_time_ / md_.update_num_, md_.max_esdf_time_);
 
   md_.esdf_need_update_ = false;
+
+  if (route_esdf_refresh_pending_) {
+    route_esdf_refresh_pending_ = false;
+    std_msgs::Empty ready;
+    route_map_ready_pub_.publish(ready);
+    ROS_INFO("Route-local occupancy and ESDF refreshed at the new start");
+  }
+
+  if (semantic_esdf_replan_pending_) {
+    semantic_esdf_replan_pending_ = false;
+    std_msgs::Empty request;
+    semantic_replan_pub_.publish(request);
+    ROS_WARN("Semantic occupancy and local ESDF synchronized; requesting a fresh global plan");
+  }
 }
 
 void SDFMap::depthPoseCallback(const sensor_msgs::ImageConstPtr& img,
@@ -857,10 +877,122 @@ void SDFMap::odomCallback(const nav_msgs::OdometryConstPtr& odom) {
   md_.has_odom_ = true;
 }
 
+void SDFMap::routeResetCallback(
+    const geometry_msgs::PoseStampedConstPtr& pose) {
+  const Eigen::Vector3d reset_position(
+      pose->pose.position.x, pose->pose.position.y, pose->pose.position.z);
+  if (!reset_position.allFinite() || !isInMap(reset_position)) {
+    ROS_ERROR("Reject map reset outside the SDF map");
+    return;
+  }
+
+  // A teleport invalidates the ordinary sensor-local cache at the preceding
+  // pose. Keep semantic_occupancy_buffer_ intact: it is the physical room and
+  // all glass/contact knowledge accumulated by earlier routes.
+  resetBuffer();
+  md_.camera_pos_ = reset_position;
+  md_.last_camera_pos_ = reset_position;
+  md_.has_odom_ = true;
+  md_.occ_need_update_ = false;
+  md_.local_updated_ = false;
+  md_.esdf_need_update_ = false;
+  while (!md_.cache_voxel_.empty()) md_.cache_voxel_.pop();
+  std::fill(md_.count_hit_.begin(), md_.count_hit_.end(), 0);
+  std::fill(md_.count_hit_and_miss_.begin(),
+            md_.count_hit_and_miss_.end(), 0);
+  route_cloud_refresh_pending_ = true;
+  route_esdf_refresh_pending_ = false;
+  ROS_WARN("Cleared stale route-local occupancy; semantic map preserved");
+}
+
+void SDFMap::semanticCloudCallback(const sensor_msgs::PointCloud2ConstPtr& cloud) {
+  pcl::PointCloud<pcl::PointXYZ> received_cloud;
+  pcl::fromROSMsg(*cloud, received_cloud);
+
+  // Do not use PointCloud2::header.seq as an application revision: roscpp
+  // assigns a fresh sequence number on every publish, even when the latched
+  // semantic cloud has not changed.  Dynamic contact commits only append
+  // points, so the cloud size is the stable content revision here.
+  if (semantic_buffer_initialized_ &&
+      received_cloud.points.size() == semantic_cloud_point_count_) {
+    semantic_occupied_cloud_ = received_cloud;
+    return;
+  }
+
+  const bool map_was_initialized = semantic_buffer_initialized_;
+  semantic_occupied_cloud_ = received_cloud;
+  semantic_cloud_point_count_ = received_cloud.points.size();
+  semantic_buffer_initialized_ = true;
+  std::fill(semantic_occupancy_buffer_.begin(),
+            semantic_occupancy_buffer_.end(), 0);
+
+  const int inf_step =
+      max(0, static_cast<int>(ceil(mp_.obstacles_inflation_ / mp_.resolution_)));
+  const int inf_width = 2 * inf_step + 1;
+  vector<Eigen::Vector3i> inf_pts(inf_width * inf_width * inf_width);
+
+  for (const pcl::PointXYZ& point : semantic_occupied_cloud_.points) {
+    const Eigen::Vector3d pos(point.x, point.y, point.z);
+    if (!isInMap(pos)) continue;
+
+    Eigen::Vector3i id;
+    posToIndex(pos, id);
+    inflatePoint(id, inf_step, inf_pts);
+    for (const Eigen::Vector3i& id_inf : inf_pts) {
+      Eigen::Vector3d pos_inf;
+      indexToPos(id_inf, pos_inf);
+      if (isInMap(pos_inf))
+        semantic_occupancy_buffer_[toAddress(id_inf)] = 1;
+    }
+  }
+
+  ROS_INFO("Persistent global occupancy rebuilt from %zu semantic points",
+           semantic_cloud_point_count_);
+
+  // A* queries semantic_occupancy_buffer_ directly, while the B-spline
+  // optimizer queries the ESDF derived from occupancy_buffer_inflate_.  Merge
+  // the new semantic voxels into the current local buffer immediately so the
+  // two planning stages cannot observe different versions of the map.
+  if (md_.has_odom_) {
+    Eigen::Vector3i semantic_min, semantic_max;
+    posToIndex(md_.camera_pos_ - mp_.local_update_range_, semantic_min);
+    posToIndex(md_.camera_pos_ + mp_.local_update_range_, semantic_max);
+    boundIndex(semantic_min);
+    boundIndex(semantic_max);
+    for (int x = semantic_min(0); x <= semantic_max(0); ++x)
+      for (int y = semantic_min(1); y <= semantic_max(1); ++y)
+        for (int z = semantic_min(2); z <= semantic_max(2); ++z) {
+          const int address = toAddress(x, y, z);
+          if (semantic_occupancy_buffer_[address] != 0)
+            md_.occupancy_buffer_inflate_[address] = 1;
+        }
+
+    md_.local_bound_min_ = semantic_min;
+    md_.local_bound_max_ = semantic_max;
+    md_.esdf_need_update_ = true;
+    if (map_was_initialized) {
+      semantic_esdf_replan_pending_ = true;
+      ROS_WARN("Semantic occupancy committed; delaying replan until local ESDF is synchronized");
+    }
+  } else if (map_was_initialized) {
+    // Odometry normally exists before a contact.  If callback ordering ever
+    // violates that assumption, wait for cloudCallback rather than announcing
+    // a map version that the optimizer cannot yet see.
+    semantic_esdf_replan_pending_ = true;
+    ROS_WARN("Semantic occupancy committed before odometry; waiting for ESDF update");
+  }
+}
+
 void SDFMap::cloudCallback(const sensor_msgs::PointCloud2ConstPtr& img) {
 
   pcl::PointCloud<pcl::PointXYZ> latest_cloud;
   pcl::fromROSMsg(*img, latest_cloud);
+
+  // Glass/contact occupancy is a persistent semantic layer. The ordinary
+  // rendered cloud is camera-local and resets the local buffer every frame;
+  // merging here prevents a previously detected candidate surface from
+  // disappearing when it leaves the current camera view.
+  latest_cloud += semantic_occupied_cloud_;
 
   md_.has_cloud_ = true;
 
@@ -880,7 +1012,9 @@ void SDFMap::cloudCallback(const sensor_msgs::PointCloud2ConstPtr& img) {
   Eigen::Vector3d p3d, p3d_inf;
 
   int inf_step = ceil(mp_.obstacles_inflation_ / mp_.resolution_);
-  int inf_step_z = 1;
+  // Inflate vertically as well as horizontally so the planner models a
+  // finite-size vehicle and cannot place its center next to floor/ceiling.
+  int inf_step_z = inf_step;
 
   double max_x, max_y, max_z, min_x, min_y, min_z;
 
@@ -948,6 +1082,10 @@ void SDFMap::cloudCallback(const sensor_msgs::PointCloud2ConstPtr& img) {
   boundIndex(md_.local_bound_max_);
 
   md_.esdf_need_update_ = true;
+  if (route_cloud_refresh_pending_) {
+    route_cloud_refresh_pending_ = false;
+    route_esdf_refresh_pending_ = true;
+  }
 }
 
 void SDFMap::publishMap() {

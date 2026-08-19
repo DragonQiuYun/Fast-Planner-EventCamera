@@ -36,6 +36,7 @@
 // #include "grad_spline/sdf_map.h"
 #include "plan_env/edt_environment.h"
 #include <boost/functional/hash.hpp>
+#include <cstdint>
 #include <queue>
 namespace fast_planner {
 // #define REACH_HORIZON 1
@@ -67,10 +68,19 @@ public:
 };
 typedef Node* NodePtr;
 
+struct OpenSetEntry0 {
+  NodePtr node;
+  double f_score;
+  std::uint64_t sequence;
+};
+
 class NodeComparator0 {
 public:
-  bool operator()(NodePtr node1, NodePtr node2) {
-    return node1->f_score > node2->f_score;
+  bool operator()(const OpenSetEntry0& entry1,
+                  const OpenSetEntry0& entry2) const {
+    if (entry1.f_score != entry2.f_score)
+      return entry1.f_score > entry2.f_score;
+    return entry1.sequence > entry2.sequence;
   }
 };
 
@@ -125,7 +135,9 @@ private:
   vector<NodePtr> path_node_pool_;
   int use_node_num_, iter_num_;
   NodeHashTable0 expanded_nodes_;
-  std::priority_queue<NodePtr, std::vector<NodePtr>, NodeComparator0> open_set_;
+  std::priority_queue<OpenSetEntry0, std::vector<OpenSetEntry0>,
+                      NodeComparator0> open_set_;
+  std::uint64_t open_set_sequence_ = 0;
   std::vector<NodePtr> path_nodes_;
 
   /* ---------- record data ---------- */

@@ -32,6 +32,7 @@
 #include <nav_msgs/Path.h>
 #include <ros/ros.h>
 #include <std_msgs/Empty.h>
+#include <std_msgs/Bool.h>
 #include <vector>
 #include <visualization_msgs/Marker.h>
 
@@ -88,6 +89,9 @@ private:
 
   /* planning data */
   bool trigger_, have_target_, have_odom_;
+  bool planning_paused_, pending_external_replan_, restart_after_pause_;
+  bool external_recovery_enabled_;
+  ros::Time external_replan_request_time_, restart_after_pause_time_;
   FSM_EXEC_STATE exec_state_;
 
   Eigen::Vector3d odom_pos_, odom_vel_;  // odometry state
@@ -100,7 +104,7 @@ private:
   /* ROS utils */
   ros::NodeHandle node_;
   ros::Timer exec_timer_, safety_timer_, vis_timer_, test_something_timer_;
-  ros::Subscriber waypoint_sub_, odom_sub_;
+  ros::Subscriber waypoint_sub_, odom_sub_, external_replan_sub_, planning_pause_sub_;
   ros::Publisher replan_pub_, new_pub_, bspline_pub_;
 
   /* helper functions */
@@ -115,6 +119,8 @@ private:
   void checkCollisionCallback(const ros::TimerEvent& e);
   void waypointCallback(const nav_msgs::PathConstPtr& msg);
   void odometryCallback(const nav_msgs::OdometryConstPtr& msg);
+  void externalReplanCallback(const std_msgs::EmptyConstPtr& msg);
+  void planningPauseCallback(const std_msgs::BoolConstPtr& msg);
 
 public:
   KinoReplanFSM(/* args */) {

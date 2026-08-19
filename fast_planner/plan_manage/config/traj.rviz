@@ -239,6 +239,14 @@ Visualization Manager:
             glass_panels: true
           Queue Size: 10
           Value: true
+        - Class: rviz/MarkerArray
+          Enabled: true
+          Marker Topic: /fig7/benchmark
+          Name: fig7_benchmark
+          Namespaces:
+            {}
+          Queue Size: 10
+          Value: true
         - Alpha: 1
           Autocompute Intensity Bounds: true
           Autocompute Value Bounds:
@@ -383,25 +391,25 @@ Visualization Manager:
   Views:
     Current:
       Class: rviz/ThirdPersonFollower
-      Distance: 11.3909321
+      Distance: 24
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.0599999987
         Stereo Focal Distance: 1
         Swap Stereo Eyes: false
         Value: false
       Focal Point:
-        X: -19.2461758
-        Y: 0.178303257
-        Z: 2.14498905e-05
+        X: 0
+        Y: 0
+        Z: 0
       Focal Shape Fixed Size: true
       Focal Shape Size: 0.0500000007
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.00999999978
-      Pitch: 0.984794497
+      Pitch: 1.2
       Target Frame: <Fixed Frame>
       Value: ThirdPersonFollower (rviz)
-      Yaw: 3.12546754
+      Yaw: 0.785398185
     Saved:
       - Class: rviz/ThirdPersonFollower
         Distance: 17.4853859

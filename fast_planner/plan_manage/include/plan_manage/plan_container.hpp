@@ -193,6 +193,10 @@ struct PlanParameters {
                                          // control points
   double clearance_;
   int dynamic_;
+  bool lock_cruise_altitude_ = false;
+  // Contact modes may need a geometry-preserving fit after inserting a small
+  // occupied patch. Keep that recovery out of the stock non-contact planner.
+  bool contact_fit_fallback_enabled_ = false;
   /* processing time */
   double time_search_ = 0.0;
   double time_optimize_ = 0.0;

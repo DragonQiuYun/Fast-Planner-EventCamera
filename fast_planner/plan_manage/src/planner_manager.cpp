@@ -25,6 +25,8 @@
 
 // #include <fstream>
 #include <plan_manage/planner_manager.h>
+#include <cmath>
+#include <limits>
 #include <thread>
 
 namespace fast_planner {
@@ -45,6 +47,11 @@ void FastPlannerManager::initPlanModules(ros::NodeHandle& nh) {
   nh.param("manager/clearance_threshold", pp_.clearance_, -1.0);
   nh.param("manager/local_segment_length", pp_.local_traj_len_, -1.0);
   nh.param("manager/control_points_distance", pp_.ctrl_pt_dist, -1.0);
+  nh.param("manager/lock_cruise_altitude", pp_.lock_cruise_altitude_, false);
+  nh.param("manager/contact_fit_fallback_enabled",
+           pp_.contact_fit_fallback_enabled_, false);
+  ROS_INFO("[planner] contact-specific trajectory fitting: %s",
+           pp_.contact_fit_fallback_enabled_ ? "enabled" : "disabled");
 
   bool use_geometric_path, use_kinodynamic_path, use_topo_path, use_optimization, use_active_perception;
   nh.param("manager/use_geometric_path", use_geometric_path, false);
@@ -107,6 +114,11 @@ bool FastPlannerManager::checkTrajCollision(double& distance) {
   while (radius < 6.0 && t_now + fut_t < local_data_.duration_) {
     fut_pt = local_data_.position_traj_.evaluateDeBoor(tm + t_now + fut_t);
 
+    if (edt_environment_->sdf_map_->getInflateOccupancy(fut_pt) != 0) {
+      distance = radius;
+      return false;
+    }
+
     double dist = edt_environment_->evaluateCoarseEDT(fut_pt, -1.0);
     if (dist < 0.1) {
       distance = radius;
@@ -147,20 +159,132 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   Eigen::Vector3d init_vel = start_vel;
   Eigen::Vector3d init_acc = start_acc;
 
+  // Fast-Planner's kinodynamic search is intentionally local.  Supplying the
+  // distant mission goal directly makes its Euclidean heuristic get trapped
+  // at a partition whenever reaching a door first requires moving away from
+  // that goal.  Compute room connectivity on the persistent full-map layer,
+  // then give the local search a receding-horizon point on that path.  The FSM
+  // still owns exactly one target: end_pt.
+  Eigen::Vector3d local_end_pt = end_pt;
+  Eigen::Vector3d local_end_vel = end_vel;
+  if (geo_path_finder_) {
+    if (!sdf_map_->hasSemanticMap()) {
+      ROS_WARN_THROTTLE(1.0, "[global guide] waiting for the full semantic map");
+      return false;
+    }
+    geo_path_finder_->reset();
+    Eigen::Vector3d global_start_pt = start_pt;
+    global_start_pt(2) = end_pt(2);
+    const int global_status =
+        geo_path_finder_->search(global_start_pt, end_pt, false);
+    if (global_status == Astar::REACH_END) {
+      const vector<Eigen::Vector3d> raw_global_path =
+          geo_path_finder_->getPath();
+      vector<Eigen::Vector3d> global_path;
+
+      // Remove voxel-scale stair steps without changing the A* homotopy. A
+      // shortcut is accepted only when every 5 cm sample is free in the same
+      // inflated semantic map used by planning.
+      auto segmentIsFree = [&](const Eigen::Vector3d& from,
+                               const Eigen::Vector3d& to) {
+        const Eigen::Vector3d delta = to - from;
+        const double length = delta.norm();
+        if (length < 1e-6) return true;
+        const int sample_count = max(1, static_cast<int>(ceil(length / 0.05)));
+        for (int sample = 0; sample <= sample_count; ++sample) {
+          const Eigen::Vector3d point =
+              from + (static_cast<double>(sample) / sample_count) * delta;
+          if (sdf_map_->getSemanticInflateOccupancy(point) != 0) return false;
+          // The occupancy layer already contains the vehicle-radius
+          // inflation. Require another 0.15 m around shortcut samples so a
+          // straightened guide cannot graze an inflated wall corner and force
+          // the local spline into a sharp avoidance turn.
+          constexpr double shortcut_clearance = 0.15;
+          for (int direction = 0; direction < 8; ++direction) {
+            const double angle = direction * M_PI / 4.0;
+            const Eigen::Vector3d offset(shortcut_clearance * cos(angle),
+                                         shortcut_clearance * sin(angle), 0.0);
+            if (sdf_map_->getSemanticInflateOccupancy(point + offset) != 0)
+              return false;
+          }
+        }
+        return true;
+      };
+
+      if (!raw_global_path.empty()) {
+        size_t anchor = 0;
+        global_path.push_back(raw_global_path.front());
+        while (anchor + 1 < raw_global_path.size()) {
+          size_t next = anchor + 1;
+          for (size_t candidate = raw_global_path.size() - 1;
+               candidate > anchor + 1; --candidate) {
+            if (segmentIsFree(raw_global_path[anchor],
+                              raw_global_path[candidate])) {
+              next = candidate;
+              break;
+            }
+          }
+          global_path.push_back(raw_global_path[next]);
+          anchor = next;
+        }
+      }
+
+      const double lookahead = max(2.5, min(5.0, pp_.local_traj_len_ - 0.5));
+      double traversed = 0.0;
+      bool selected_local_end = false;
+
+      for (size_t i = 1; i < global_path.size(); ++i) {
+        const Eigen::Vector3d segment = global_path[i] - global_path[i - 1];
+        const double segment_length = segment.norm();
+        if (segment_length < 1e-6) continue;
+        if (traversed + segment_length >= lookahead) {
+          const double ratio = (lookahead - traversed) / segment_length;
+          local_end_pt = global_path[i - 1] + ratio * segment;
+          // The full-map guide chooses indoor XY connectivity only.  Keep the
+          // local trajectory at the mission cruise altitude instead of
+          // inheriting arbitrary vertical tie-breaking from grid A*.
+          local_end_pt(2) = end_pt(2);
+          // Do not impose a synthetic terminal tangent on the internal guide
+          // point. Kinodynamic A* connects to this state with a cubic shot;
+          // if its current velocity differs from that imposed tangent, the
+          // shot can overshoot and return, creating the yellow loops visible
+          // in RViz. Keep the mission's original (normally zero) end velocity,
+          // while ordinary rolling replans preserve continuity at the start.
+          local_end_vel = end_vel;
+          selected_local_end = true;
+          break;
+        }
+        traversed += segment_length;
+      }
+
+      if (selected_local_end) {
+        ROS_INFO("[global guide] local endpoint (%.2f, %.2f, %.2f), mission goal unchanged",
+                 local_end_pt(0), local_end_pt(1), local_end_pt(2));
+      }
+    } else {
+      ROS_WARN_THROTTLE(
+          1.0,
+          "[global guide] full-map semantic A* failed; keeping the mission goal and retrying");
+      return false;
+    }
+  }
+
   // kinodynamic path searching
 
   t1 = ros::Time::now();
 
   kino_path_finder_->reset();
 
-  int status = kino_path_finder_->search(start_pt, start_vel, start_acc, end_pt, end_vel, true);
+  int status = kino_path_finder_->search(start_pt, start_vel, start_acc,
+                                         local_end_pt, local_end_vel, true);
 
   if (status == KinodynamicAstar::NO_PATH) {
     cout << "[kino replan]: kinodynamic search fail!" << endl;
 
     // retry searching with discontinuous initial state
     kino_path_finder_->reset();
-    status = kino_path_finder_->search(start_pt, start_vel, start_acc, end_pt, end_vel, false);
+    status = kino_path_finder_->search(start_pt, start_vel, start_acc,
+                                       local_end_pt, local_end_vel, false);
 
     if (status == KinodynamicAstar::NO_PATH) {
       cout << "[kino replan]: Can't find path." << endl;
@@ -174,18 +298,86 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   }
 
   plan_data_.kino_path_ = kino_path_finder_->getKinoTraj(0.01);
+  double kino_path_length = 0.0;
+  bool kino_path_safe = true;
+  Eigen::Vector3d kino_unsafe_sample = Eigen::Vector3d::Zero();
+  for (const Eigen::Vector3d& sample : plan_data_.kino_path_) {
+    if (edt_environment_->sdf_map_->getInflateOccupancy(sample) != 0) {
+      kino_path_safe = false;
+      kino_unsafe_sample = sample;
+      break;
+    }
+  }
+  for (size_t i = 1; i < plan_data_.kino_path_.size(); ++i)
+    kino_path_length +=
+        (plan_data_.kino_path_[i] - plan_data_.kino_path_[i - 1]).norm();
 
   t_search = (ros::Time::now() - t1).toSec();
 
   // parameterize the path to bspline
 
-  double                  ts = pp_.ctrl_pt_dist / pp_.max_vel_;
+  // The stock formula works with Fast-Planner's multi-metre-per-second
+  // examples, but at the Fig7 contact speeds it can produce 1--2 second
+  // sample gaps and an ill-conditioned indoor B-spline.  Keep the configured
+  // spatial density while capping the temporal gap.
+  double                  ts = min(pp_.ctrl_pt_dist / pp_.max_vel_, 0.40);
   vector<Eigen::Vector3d> point_set, start_end_derivatives;
   kino_path_finder_->getSamples(ts, point_set, start_end_derivatives);
+
+  auto applyCruiseAltitude = [&](vector<Eigen::Vector3d>& samples,
+                                 vector<Eigen::Vector3d>& derivatives,
+                                 const double interval) {
+    if (!pp_.lock_cruise_altitude_ || samples.size() < 2 ||
+        derivatives.size() != 4)
+      return;
+    // Preserve the measured trajectory start.  Overwriting every control
+    // point with end_pt.z shifts the complete spline away from the vehicle.
+    // Use a linear vertical profile instead: normally dz is zero; after a
+    // small initialization error it converges smoothly to the cruise height.
+    const double duration = interval * static_cast<double>(samples.size() - 1);
+    const double target_z = local_end_pt(2);
+    const double vertical_velocity =
+        duration > 1e-6 ? (target_z - start_pt(2)) / duration : 0.0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+      const double ratio = static_cast<double>(i) /
+                           static_cast<double>(samples.size() - 1);
+      samples[i](2) = start_pt(2) + ratio * (target_z - start_pt(2));
+    }
+    derivatives[0](2) = vertical_velocity;
+    derivatives[1](2) = vertical_velocity;
+    derivatives[2](2) = 0.0;
+    derivatives[3](2) = 0.0;
+  };
+  applyCruiseAltitude(point_set, start_end_derivatives, ts);
 
   Eigen::MatrixXd ctrl_pts;
   NonUniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
   NonUniformBspline init(ctrl_pts, 3, ts);
+  const Eigen::MatrixXd search_ctrl_pts = ctrl_pts;
+
+  auto trajectoryIsSafe = [&](const Eigen::MatrixXd& points,
+                              const double interval,
+                              Eigen::Vector3d& unsafe_sample) {
+    NonUniformBspline candidate(points, 3, interval);
+    const double duration = candidate.getTimeSum();
+    // Keep at least ten collision checks per spline span. Dense fallback
+    // splines must not accidentally receive a coarser safety test merely
+    // because their knot interval is shorter.
+    const double collision_check_step =
+        min(0.02, max(0.002, interval / 10.0));
+    for (double t = 0.0; t <= duration + 1e-6;
+         t += collision_check_step) {
+      const double sample_time = min(t, duration);
+      unsafe_sample = candidate.evaluateDeBoorT(sample_time);
+      if (edt_environment_->sdf_map_->getInflateOccupancy(unsafe_sample) != 0)
+        return false;
+    }
+    return true;
+  };
+
+  Eigen::Vector3d front_unsafe_sample = Eigen::Vector3d::Zero();
+  const bool front_end_safe =
+      trajectoryIsSafe(search_ctrl_pts, ts, front_unsafe_sample);
 
   // bspline trajectory optimization
 
@@ -197,7 +389,374 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     cost_function |= BsplineOptimizer::ENDPOINT;
   }
 
-  ctrl_pts = bspline_optimizers_[0]->BsplineOptimizeTraj(ctrl_pts, ts, cost_function, 1, 1);
+  // Non-contact uses Fast-Planner's stock optimizer even when the raw
+  // least-squares initialization touches an inflated wall: moving that curve
+  // away from known obstacles is exactly the optimizer's job. Contact modes
+  // may instead have a just-inserted voxel at the center of the old route and
+  // use their dedicated map-update fallback below.
+  if (front_end_safe || !pp_.contact_fit_fallback_enabled_) {
+    ctrl_pts = bspline_optimizers_[0]->BsplineOptimizeTraj(
+        ctrl_pts, ts, cost_function, 1, 1);
+  } else {
+    // NLOpt assumes a usable initial curve. Passing a spline that already
+    // crosses occupied space frequently throws and cannot repair a large
+    // corner cut reliably; go directly to the exact-position fallback below.
+    ROS_WARN("[kino replan] stock least-squares fit is occupied at "
+             "(%.2f, %.2f, %.2f); skipping NLOpt and rebuilding the fit",
+             front_unsafe_sample(0), front_unsafe_sample(1),
+             front_unsafe_sample(2));
+  }
+
+  // The optimizer uses soft obstacle costs and can occasionally smooth an
+  // indoor corner through an inflated wall.  Keep the collision-free
+  // front-end parameterization as a fallback instead of repeatedly rejecting
+  // the entire plan and leaving the vehicle at its start.
+  auto trajectoryLength = [&](const Eigen::MatrixXd& points,
+                              const double interval) {
+    NonUniformBspline candidate(points, 3, interval);
+    const double duration = candidate.getTimeSum();
+    Eigen::Vector3d previous = candidate.evaluateDeBoorT(0.0);
+    double length = 0.0;
+    for (double t = 0.02; t < duration; t += 0.02) {
+      const Eigen::Vector3d current = candidate.evaluateDeBoorT(t);
+      length += (current - previous).norm();
+      previous = current;
+    }
+    length += (candidate.evaluateDeBoorT(duration) - previous).norm();
+    return length;
+  };
+
+  // Fast-Planner's stock parameterization solves K position equations plus
+  // four endpoint derivative equations for only K+2 controls.  The resulting
+  // least-squares curve is smooth, but it is not required to pass through the
+  // collision-free search samples.  In a narrow room this can shorten a safe
+  // path by cutting straight through a wall.  This fallback uses the K
+  // position equations and the two endpoint velocity equations as a square
+  // system.  It therefore interpolates every searched position exactly while
+  // retaining continuous start/end motion; acceleration feasibility is dealt
+  // with later by geometry-preserving uniform knot-time scaling.
+  auto parameterizePositionConstrained = [](
+      const double interval,
+      const vector<Eigen::Vector3d>& samples,
+      const vector<Eigen::Vector3d>& derivatives,
+      Eigen::MatrixXd& points) {
+    if (interval <= 0.0 || samples.size() < 2 || derivatives.size() != 4)
+      return false;
+
+    const int sample_count = static_cast<int>(samples.size());
+    Eigen::MatrixXd system =
+        Eigen::MatrixXd::Zero(sample_count + 2, sample_count + 2);
+    Eigen::MatrixXd target = Eigen::MatrixXd::Zero(sample_count + 2, 3);
+
+    const Eigen::RowVector3d position_weights(1.0 / 6.0, 4.0 / 6.0,
+                                               1.0 / 6.0);
+    const Eigen::RowVector3d velocity_weights(
+        -1.0 / (2.0 * interval), 0.0, 1.0 / (2.0 * interval));
+    for (int i = 0; i < sample_count; ++i) {
+      system.block(i, i, 1, 3) = position_weights;
+      target.row(i) = samples[i].transpose();
+    }
+    system.block(sample_count, 0, 1, 3) = velocity_weights;
+    system.block(sample_count + 1, sample_count - 1, 1, 3) =
+        velocity_weights;
+    target.row(sample_count) = derivatives[0].transpose();
+    target.row(sample_count + 1) = derivatives[1].transpose();
+
+    Eigen::ColPivHouseholderQR<Eigen::MatrixXd> solver(system);
+    points = solver.solve(target);
+    if (!points.allFinite()) return false;
+
+    // Do not publish a numerically ill-conditioned interpolation.
+    const double residual =
+        (system * points - target).cwiseAbs().maxCoeff();
+    return residual < 1e-5;
+  };
+
+  // Last-resort geometry-preserving conversion for a collision-free searched
+  // path.  A cubic least-squares fit may cut the inside of a newly inserted
+  // contact voxel even when every point of Kinodynamic A* is safe.  Repeating
+  // each true polyline corner three times prevents a cubic span from mixing
+  // the incoming and outgoing segments; intermediate controls remain
+  // collinear with a collision-checked segment.  Consequently this B-spline
+  // has the searched polyline's geometry instead of inventing a shortcut.
+  //
+  // Repeated corners imply zero velocity at a corner, so this fallback is
+  // intentionally restricted to collision recovery, where the vehicle has
+  // already completed its braking/retreat and is nearly stationary.
+  auto buildPolylinePreservingSpline = [&](Eigen::MatrixXd& points,
+                                            double& interval,
+                                            double& length) {
+    if (!kino_path_safe || plan_data_.kino_path_.size() < 2)
+      return false;
+    // Collision recovery is released below 0.05 m/s. Keep a little odometry
+    // noise margin, but never select this zero-corner-velocity representation
+    // during an ordinary moving replan.
+    constexpr double stationary_threshold = 0.08;
+    if (start_vel.norm() > stationary_threshold)
+      return false;
+
+    vector<Eigen::Vector3d> preserving_path = plan_data_.kino_path_;
+    if (pp_.lock_cruise_altitude_) {
+      for (size_t i = 0; i < preserving_path.size(); ++i) {
+        const double ratio = static_cast<double>(i) /
+                             static_cast<double>(preserving_path.size() - 1);
+        preserving_path[i](2) =
+            start_pt(2) + ratio * (local_end_pt(2) - start_pt(2));
+        if (edt_environment_->sdf_map_->getInflateOccupancy(
+                preserving_path[i]) != 0)
+          return false;
+      }
+    }
+
+    auto segmentIsSafe = [&](const Eigen::Vector3d& from,
+                             const Eigen::Vector3d& to) {
+      const double segment_length = (to - from).norm();
+      const int sample_count =
+          max(1, static_cast<int>(ceil(segment_length / 0.01)));
+      for (int i = 0; i <= sample_count; ++i) {
+        const double ratio = static_cast<double>(i) /
+                             static_cast<double>(sample_count);
+        const Eigen::Vector3d sample = from + ratio * (to - from);
+        if (edt_environment_->sdf_map_->getInflateOccupancy(sample) != 0)
+          return false;
+      }
+      return true;
+    };
+
+    // Greedily remove redundant dense A* samples, but only while the direct
+    // segment has been checked against the current (post-contact) map.
+    vector<Eigen::Vector3d> corners;
+    corners.push_back(preserving_path.front());
+    size_t anchor = 0;
+    const size_t last = preserving_path.size() - 1;
+    while (anchor < last) {
+      size_t furthest_safe = anchor + 1;
+      if (!segmentIsSafe(preserving_path[anchor],
+                         preserving_path[furthest_safe]))
+        return false;
+      for (size_t probe = anchor + 2; probe <= last; ++probe) {
+        if (!segmentIsSafe(preserving_path[anchor],
+                           preserving_path[probe]))
+          break;
+        furthest_safe = probe;
+      }
+      const Eigen::Vector3d next = preserving_path[furthest_safe];
+      if ((next - corners.back()).norm() > 1e-5)
+        corners.push_back(next);
+      anchor = furthest_safe;
+    }
+    if (corners.size() < 2)
+      return false;
+
+    // Populate each safe straight segment at a regular spatial density. Only
+    // actual turns are triplicated, so straight flight does not repeatedly
+    // stop. Four consecutive cubic controls can therefore belong to at most
+    // one checked segment.
+    constexpr double kControlSpacing = 0.10;
+    vector<Eigen::Vector3d> controls;
+    controls.reserve(static_cast<size_t>(kino_path_length /
+                                         kControlSpacing) +
+                     3 * corners.size() + 3);
+    controls.push_back(corners.front());
+    controls.push_back(corners.front());
+    controls.push_back(corners.front());
+    for (size_t i = 1; i < corners.size(); ++i) {
+      const Eigen::Vector3d delta = corners[i] - corners[i - 1];
+      const double segment_length = delta.norm();
+      const int pieces =
+          max(1, static_cast<int>(ceil(segment_length / kControlSpacing)));
+      for (int piece = 1; piece < pieces; ++piece) {
+        const double ratio = static_cast<double>(piece) /
+                             static_cast<double>(pieces);
+        controls.push_back(corners[i - 1] + ratio * delta);
+      }
+      controls.push_back(corners[i]);
+      controls.push_back(corners[i]);
+      controls.push_back(corners[i]);
+    }
+    if (controls.size() < 4)
+      return false;
+
+    points.resize(static_cast<int>(controls.size()), 3);
+    for (size_t i = 0; i < controls.size(); ++i)
+      points.row(static_cast<int>(i)) = controls[i].transpose();
+
+    // Start conservatively. The existing uniform time-scaling stage below
+    // subsequently enforces both velocity and acceleration without changing
+    // this verified geometry.
+    interval = max(0.06, kControlSpacing / max(0.05, pp_.max_vel_));
+    Eigen::Vector3d unsafe_sample = Eigen::Vector3d::Zero();
+    if (!trajectoryIsSafe(points, interval, unsafe_sample))
+      return false;
+    length = trajectoryLength(points, interval);
+    return kino_path_length <= 1e-3 ||
+           length <= max(kino_path_length + 0.25,
+                         1.10 * kino_path_length);
+  };
+
+  // In a tight indoor map the soft optimizer can occasionally move several
+  // control points to the opposite side of the front-end path.  Such a spline
+  // may remain collision-free while containing the sharp loops seen in RViz.
+  // Treat optimization as an optional refinement: it may shorten/smooth the
+  // Kinodynamic A* result, but it may not replace it with a large detour.
+  const double front_end_length = trajectoryLength(search_ctrl_pts, ts);
+  const double optimized_length = trajectoryLength(ctrl_pts, ts);
+  double max_control_shift = 0.0;
+  if (ctrl_pts.rows() == search_ctrl_pts.rows()) {
+    for (int i = 0; i < ctrl_pts.rows(); ++i) {
+      max_control_shift =
+          max(max_control_shift,
+              (ctrl_pts.row(i) - search_ctrl_pts.row(i)).norm());
+    }
+  }
+  const bool front_end_distorted =
+      kino_path_length > 1e-3 &&
+      front_end_length > max(kino_path_length + 0.50,
+                             1.30 * kino_path_length);
+  const bool optimizer_distorted =
+      optimized_length > max(front_end_length + 0.50,
+                             1.30 * front_end_length) ||
+      (kino_path_length > 1e-3 &&
+       optimized_length > max(kino_path_length + 0.75,
+                              1.35 * kino_path_length)) ||
+      max_control_shift > 1.50;
+
+  Eigen::Vector3d optimized_unsafe_sample = Eigen::Vector3d::Zero();
+  Eigen::Vector3d refined_unsafe_sample = Eigen::Vector3d::Zero();
+  const bool optimized_safe =
+      trajectoryIsSafe(ctrl_pts, ts, optimized_unsafe_sample);
+  if (!optimized_safe || optimizer_distorted) {
+    bool recovered = false;
+    Eigen::MatrixXd fallback_ctrl_pts = search_ctrl_pts;
+    if (!front_end_distorted && front_end_safe) {
+      ctrl_pts = fallback_ctrl_pts;
+      recovered = true;
+      if (optimizer_distorted) {
+        ROS_WARN("[kino replan] rejected distorted optimization "
+                 "(length %.2f -> %.2f m, max control shift %.2f m); "
+                 "using front-end spline",
+                 front_end_length, optimized_length, max_control_shift);
+      } else {
+        ROS_WARN("[kino replan] optimized spline cut an obstacle; using safe front-end spline");
+      }
+    }
+
+    // A collision-free kinodynamic path can still be cut by the stock
+    // least-squares cubic fit at a tight wall corner. Re-sample the exact same
+    // searched trajectory and interpolate all its positions before giving up;
+    // this changes neither A* costs nor homotopy.
+    if (!recovered && pp_.contact_fit_fallback_enabled_) {
+      const double density_factors[3] = {0.5, 0.25, 0.125};
+      for (const double factor : density_factors) {
+        double refined_ts = max(0.04, ts * factor);
+        vector<Eigen::Vector3d> refined_points, refined_derivatives;
+        kino_path_finder_->getSamples(refined_ts, refined_points,
+                                      refined_derivatives);
+        applyCruiseAltitude(refined_points, refined_derivatives, refined_ts);
+        Eigen::MatrixXd refined_ctrl_pts;
+        if (!parameterizePositionConstrained(
+                refined_ts, refined_points, refined_derivatives,
+                refined_ctrl_pts))
+          continue;
+        const double refined_length =
+            trajectoryLength(refined_ctrl_pts, refined_ts);
+        const bool refined_distorted =
+            kino_path_length > 1e-3 &&
+            refined_length > max(kino_path_length + 0.50,
+                                 1.30 * kino_path_length);
+        if (!refined_distorted && trajectoryIsSafe(
+                refined_ctrl_pts, refined_ts, refined_unsafe_sample)) {
+          ctrl_pts = refined_ctrl_pts;
+          ts = refined_ts;
+          recovered = true;
+          ROS_WARN("[kino replan] least-squares cubic cut a corner; using "
+                   "collision-checked %.3f s position-interpolating fit "
+                   "(length %.2f m)",
+                   ts, refined_length);
+          break;
+        }
+      }
+    }
+
+    // The interpolation above is still a global linear solve and can
+    // overshoot a contact voxel between two exactly interpolated samples.
+    // During the stationary post-contact replan, fall back to a cubic whose
+    // convex-hull spans are confined to individually checked A* segments.
+    if (!recovered && pp_.contact_fit_fallback_enabled_) {
+      Eigen::MatrixXd preserving_ctrl_pts;
+      double preserving_ts = ts;
+      double preserving_length = 0.0;
+      if (buildPolylinePreservingSpline(preserving_ctrl_pts, preserving_ts,
+                                        preserving_length)) {
+        ctrl_pts = preserving_ctrl_pts;
+        ts = preserving_ts;
+        recovered = true;
+        ROS_WARN("[kino replan] fitted splines cut the new contact voxel; "
+                 "using geometry-preserving A* spline (length %.2f m, "
+                 "%d controls)",
+                 preserving_length, static_cast<int>(ctrl_pts.rows()));
+      }
+    }
+
+    // When the dense fit is still too close to a corner, search between the
+    // short front-end controls and the optimizer's collision-free controls.
+    // This retains only the smallest verified correction and rejects the
+    // large loop represented by the full optimized solution.
+    if (!recovered && pp_.contact_fit_fallback_enabled_ && optimized_safe &&
+        ctrl_pts.rows() == search_ctrl_pts.rows()) {
+      Eigen::MatrixXd best_blend;
+      double best_length = std::numeric_limits<double>::infinity();
+      double best_alpha = 0.0;
+      const double allowed_length =
+          kino_path_length > 1e-3
+              ? max(kino_path_length + 0.75, 1.35 * kino_path_length)
+              : max(front_end_length + 0.75, 1.35 * front_end_length);
+      for (int step = 1; step <= 20; ++step) {
+        const double alpha = 0.05 * static_cast<double>(step);
+        const Eigen::MatrixXd blended =
+            (1.0 - alpha) * search_ctrl_pts + alpha * ctrl_pts;
+        const double blended_length = trajectoryLength(blended, ts);
+        if (blended_length > allowed_length) continue;
+        Eigen::Vector3d blended_unsafe_sample;
+        if (!trajectoryIsSafe(blended, ts, blended_unsafe_sample)) continue;
+        if (blended_length < best_length) {
+          best_blend = blended;
+          best_length = blended_length;
+          best_alpha = alpha;
+        }
+      }
+      if (best_alpha > 0.0) {
+        ctrl_pts = best_blend;
+        recovered = true;
+        ROS_WARN("[kino replan] using collision-checked optimizer blend "
+                 "alpha=%.2f (length %.2f m)",
+                 best_alpha, best_length);
+      }
+    }
+
+    if (!recovered) {
+      ROS_ERROR("[kino replan] refusing unsafe/distorted B-splines "
+                "(kino %.2f m [%s], front %.2f m [%s], optimized %.2f m "
+                "[%s], max shift %.2f m)",
+                kino_path_length, kino_path_safe ? "safe" : "occupied",
+                front_end_length, front_end_safe ? "safe" : "occupied",
+                optimized_length, optimized_safe ? "safe" : "occupied",
+                max_control_shift);
+      if (!kino_path_safe)
+        ROS_ERROR("[kino replan] dense A* collision sample: (%.2f, %.2f, %.2f)",
+                  kino_unsafe_sample(0), kino_unsafe_sample(1),
+                  kino_unsafe_sample(2));
+      if (!front_end_safe)
+        ROS_ERROR("[kino replan] front-end spline collision sample: (%.2f, %.2f, %.2f)",
+                  front_unsafe_sample(0), front_unsafe_sample(1),
+                  front_unsafe_sample(2));
+      if (!optimized_safe)
+        ROS_ERROR("[kino replan] optimized spline collision sample: (%.2f, %.2f, %.2f)",
+                  optimized_unsafe_sample(0), optimized_unsafe_sample(1),
+                  optimized_unsafe_sample(2));
+      return false;
+    }
+  }
 
   t_opt = (ros::Time::now() - t1).toSec();
 
@@ -212,10 +771,30 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
 
   int iter_num = 0;
   while (!feasible && ros::ok()) {
+    // Local knot edits alter not only timing but also the spatial B-spline and
+    // can push a collision-checked indoor curve back into a wall.  Uniformly
+    // scale every knot around the trajectory time origin instead: velocity
+    // scales by 1/r and acceleration by 1/r^2 while the geometric curve stays
+    // exactly unchanged.
+    double time_scale = pos.checkRatio();
+    if (!std::isfinite(time_scale) || time_scale <= 1.0)
+      time_scale = 1.05;
+    else
+      time_scale *= 1.02;
 
-    feasible = pos.reallocateTime();
+    Eigen::VectorXd knots = pos.getKnot();
+    const double time_origin = knots(3);
+    for (int i = 0; i < knots.rows(); ++i)
+      knots(i) = time_origin + time_scale * (knots(i) - time_origin);
+    pos.setKnot(knots);
+    feasible = pos.checkFeasibility(false);
 
     if (++iter_num >= 3) break;
+  }
+
+  if (!feasible) {
+    ROS_ERROR("[kino replan] B-spline remains dynamically infeasible after time reallocation");
+    return false;
   }
 
   // pos.checkFeasibility(true);
@@ -223,10 +802,33 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
 
   double tn = pos.getTimeSum();
 
+  const Eigen::Vector3d published_start = pos.evaluateDeBoorT(0.0);
+  if ((published_start - start_pt).norm() > 0.15) {
+    ROS_ERROR("[kino replan] B-spline start differs from odometry by %.2f m; rejecting trajectory",
+              (published_start - start_pt).norm());
+    return false;
+  }
+
   cout << "[kino replan]: Reallocate ratio: " << tn / to << endl;
   if (tn / to > 3.0) ROS_ERROR("reallocate error.");
 
   t_adjust = (ros::Time::now() - t1).toSec();
+
+  // Optimization is soft-constrained. Reject any resulting B-spline that
+  // crosses an inflated obstacle or an analytic floor/ceiling bound before it
+  // can be published to the controller.
+  for (double t = 0.0; t < tn; t += 0.02) {
+    const Eigen::Vector3d sample = pos.evaluateDeBoorT(t);
+    if (edt_environment_->sdf_map_->getInflateOccupancy(sample) != 0) {
+      ROS_ERROR("[kino replan] final trajectory unsafe at (%.2f, %.2f, %.2f)",
+                sample(0), sample(1), sample(2));
+      return false;
+    }
+  }
+  if (edt_environment_->sdf_map_->getInflateOccupancy(pos.evaluateDeBoorT(tn)) != 0) {
+    ROS_ERROR("[kino replan] trajectory endpoint violates collision/height bounds");
+    return false;
+  }
 
   // save planned results
 

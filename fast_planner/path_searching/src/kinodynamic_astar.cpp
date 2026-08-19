@@ -217,7 +217,7 @@ int KinodynamicAstar::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v, 
           double dt = tau * double(k) / double(check_num_);
           stateTransit(cur_state, xt, um, dt);
           pos = xt.head(3);
-          if (edt_environment_->sdf_map_->getInflateOccupancy(pos) == 1 )
+          if (!isTrajectoryPointSafe(pos))
           {
             is_occ = true;
             break;
@@ -332,6 +332,8 @@ void KinodynamicAstar::setParam(ros::NodeHandle& nh)
   nh.param("search/resolution_astar", resolution_, -1.0);
   nh.param("search/time_resolution", time_resolution_, -1.0);
   nh.param("search/lambda_heu", lambda_heu_, -1.0);
+  nh.param("search/trajectory_fit_clearance", trajectory_fit_clearance_, 0.0);
+  trajectory_fit_clearance_ = max(0.0, trajectory_fit_clearance_);
   nh.param("search/allocate_num", allocate_num_, -1);
   nh.param("search/check_num", check_num_, -1);
   nh.param("search/optimistic", optimistic_, true);
@@ -355,6 +357,35 @@ void KinodynamicAstar::retrievePath(PathNodePtr end_node)
 
   reverse(path_nodes_.begin(), path_nodes_.end());
 }
+
+bool KinodynamicAstar::isTrajectoryPointSafe(const Eigen::Vector3d& pos) const
+{
+  if (edt_environment_->sdf_map_->getInflateOccupancy(pos) != 0)
+    return false;
+
+  if (trajectory_fit_clearance_ <= 1e-6)
+    return true;
+
+  // The occupancy map already includes the vehicle radius.  This additional
+  // horizontal ring is not another vehicle model: it gives the cubic
+  // B-spline fitted after the search enough room to round a grid/path corner
+  // without cutting back into an inflated wall.  Use a square ring because
+  // the voxel map and its inflation are axis aligned.
+  for (int dx = -1; dx <= 1; ++dx)
+  {
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+      if (dx == 0 && dy == 0)
+        continue;
+      const Eigen::Vector3d offset(dx * trajectory_fit_clearance_,
+                                   dy * trajectory_fit_clearance_, 0.0);
+      if (edt_environment_->sdf_map_->getInflateOccupancy(pos + offset) != 0)
+        return false;
+    }
+  }
+  return true;
+}
+
 double KinodynamicAstar::estimateHeuristic(Eigen::VectorXd x1, Eigen::VectorXd x2, double& optimal_time)
 {
   const Vector3d dp = x2.head(3) - x1.head(3);
@@ -423,6 +454,10 @@ bool KinodynamicAstar::computeShotTraj(Eigen::VectorXd state1, Eigen::VectorXd s
 
   /* ---------- forward checking of trajectory ---------- */
   double t_delta = t_d / 10;
+  const double chord_length = dp.norm();
+  double shot_path_length = 0.0;
+  double previous_progress = 0.0;
+  Eigen::Vector3d previous_coord = p0;
   for (double time = t_delta; time <= t_d; time += t_delta)
   {
     t = VectorXd::Zero(4);
@@ -443,8 +478,30 @@ bool KinodynamicAstar::computeShotTraj(Eigen::VectorXd state1, Eigen::VectorXd s
       }
     }
 
-    if (coord(0) < origin_(0) || coord(0) >= map_size_3d_(0) || coord(1) < origin_(1) || coord(1) >= map_size_3d_(1) ||
-        coord(2) < origin_(2) || coord(2) >= map_size_3d_(2))
+    shot_path_length += (coord - previous_coord).norm();
+    previous_coord = coord;
+    if (chord_length > 0.20)
+    {
+      const double progress = (coord - p0).dot(dp) /
+                              (chord_length * chord_length);
+      // A shot is only a terminal connection, not another path-searching
+      // mechanism. Reject cubics that move noticeably away from the endpoint,
+      // overshoot it, or return along their own chord; those are the yellow
+      // loops that appeared when replanning states disagreed.
+      if (progress < previous_progress - 0.02 || progress < -0.03 ||
+          progress > 1.05)
+      {
+        ROS_WARN_THROTTLE(1.0,
+                          "[kino A*] rejected a backtracking terminal shot");
+        return false;
+      }
+      previous_progress = progress;
+    }
+
+    const Eigen::Vector3d map_max = origin_ + map_size_3d_;
+    if (coord(0) < origin_(0) || coord(0) >= map_max(0) ||
+        coord(1) < origin_(1) || coord(1) >= map_max(1) ||
+        coord(2) < origin_(2) || coord(2) >= map_max(2))
     {
       return false;
     }
@@ -452,10 +509,18 @@ bool KinodynamicAstar::computeShotTraj(Eigen::VectorXd state1, Eigen::VectorXd s
     // if (edt_environment_->evaluateCoarseEDT(coord, -1.0) <= margin_) {
     //   return false;
     // }
-    if (edt_environment_->sdf_map_->getInflateOccupancy(coord) == 1)
+    if (!isTrajectoryPointSafe(coord))
     {
       return false;
     }
+  }
+  if (chord_length > 0.20 && shot_path_length > 1.35 * chord_length)
+  {
+    ROS_WARN_THROTTLE(1.0,
+                      "[kino A*] rejected an excessively curved terminal shot "
+                      "(path %.2f m, chord %.2f m)",
+                      shot_path_length, chord_length);
+    return false;
   }
   coef_shot_ = coef;
   t_shot_ = t_d;
@@ -664,7 +729,11 @@ void KinodynamicAstar::getSamples(double& ts, vector<Eigen::Vector3d>& point_set
   else
   {
     t = path_nodes_.back()->duration;
-    end_vel = node->state.tail(3);
+    // `node` was walked back to the start node while accumulating T_sum.
+    // Using its velocity as the terminal derivative bends the fitted
+    // B-spline back toward the old motion direction.  The terminal derivative
+    // belongs to the last searched node.
+    end_vel = path_nodes_.back()->state.tail(3);
     end_acc = path_nodes_.back()->input;
   }
 
@@ -753,7 +822,13 @@ std::vector<PathNodePtr> KinodynamicAstar::getVisitedNodes()
 
 Eigen::Vector3i KinodynamicAstar::posToIndex(Eigen::Vector3d pt)
 {
-  Vector3i idx = ((pt - origin_) * inv_resolution_).array().floor().cast<int>();
+  // Match geometric A*: keep exact voxel-boundary states stable under binary
+  // floating-point integration. This changes no physical resolution or cost.
+  constexpr double kVoxelIndexEpsilon = 1e-6;
+  Vector3i idx = (((pt - origin_) * inv_resolution_).array() +
+                  kVoxelIndexEpsilon)
+                     .floor()
+                     .cast<int>();
 
   // idx << floor((pt(0) - origin_(0)) * inv_resolution_), floor((pt(1) -
   // origin_(1)) * inv_resolution_),

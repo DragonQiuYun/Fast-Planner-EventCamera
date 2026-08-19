@@ -25,6 +25,7 @@
 
 #include "bspline_opt/bspline_optimizer.h"
 #include <nlopt.hpp>
+#include <algorithm>
 // using namespace std;
 
 namespace fast_planner {
@@ -53,6 +54,9 @@ void BsplineOptimizer::setParam(ros::NodeHandle& nh) {
   nh.param("optimization/dist0", dist0_, -1.0);
   nh.param("optimization/max_vel", max_vel_, -1.0);
   nh.param("optimization/max_acc", max_acc_, -1.0);
+  nh.param("optimization/lock_cruise_altitude", lock_cruise_altitude_, false);
+  nh.param("optimization/control_point_bound", control_point_bound_, 10.0);
+  control_point_bound_ = std::max(0.05, control_point_bound_);
   nh.param("optimization/visib_min", visib_min_, -1.0);
   nh.param("optimization/dlmin", dlmin_, -1.0);
   nh.param("optimization/wnl", wnl_, -1.0);
@@ -162,10 +166,16 @@ void BsplineOptimizer::optimize() {
 
   if (dim_ != 1) {
     vector<double> lb(variable_num_), ub(variable_num_);
-    const double   bound = 10.0;
+    const double bound = control_point_bound_;
     for (int i = 0; i < variable_num_; ++i) {
       lb[i] = q[i] - bound;
       ub[i] = q[i] + bound;
+      // In a planar benchmark the optimizer must not create a vertically
+      // collision-free curve that becomes invalid when z is later locked.
+      if (lock_cruise_altitude_ && i % dim_ == 2) {
+        lb[i] = q[i];
+        ub[i] = q[i];
+      }
     }
     opt.set_lower_bounds(lb);
     opt.set_upper_bounds(ub);

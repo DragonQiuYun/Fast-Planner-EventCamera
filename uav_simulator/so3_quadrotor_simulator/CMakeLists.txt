@@ -5,6 +5,8 @@ add_compile_options(-std=c++11)
 
 find_package(catkin REQUIRED COMPONENTS
   roscpp
+  geometry_msgs
+  std_msgs
   quadrotor_msgs
   uav_utils
   cmake_utils
@@ -25,7 +27,7 @@ include_directories(${ARMADILLO_INCLUDE_DIRS})
 catkin_package(
   INCLUDE_DIRS include
 #  LIBRARIES irobot_msgs
-  CATKIN_DEPENDS roscpp quadrotor_msgs uav_utils
+  CATKIN_DEPENDS roscpp geometry_msgs std_msgs quadrotor_msgs uav_utils
   DEPENDS Eigen3 system_lib
 )
 

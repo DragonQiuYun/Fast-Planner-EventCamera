@@ -1,13 +1,35 @@
 <launch>
   <!-- size of map, change the size in x, y, z according to your application -->
-  <arg name="map_size_x" value="20.0"/>
-  <arg name="map_size_y" value="12.0"/>
-  <arg name="map_size_z" value="3.0"/>
+  <arg name="map_size_x" value="18.0"/>
+  <arg name="map_size_y" value="18.0"/>
+  <arg name="map_size_z" value="2.8"/>
 
   <!-- topic of your odometry such as VIO or LIO -->
-  <arg name="odom_topic" value="/state_ukf/odom" />
+  <arg name="odom_topic" default="/state_ukf/odom" />
   <arg name="map_seed" default="-1" />
+  <arg name="random_start" default="false" />
   <arg name="glass_detectable" default="true" />
+  <arg name="benchmark_method" default="standard" />
+  <arg name="max_vel" default="3.0" />
+  <arg name="max_acc" default="2.0" />
+  <arg name="min_ray_length" default="0.5" />
+  <arg name="obstacles_inflation" default="0.099" />
+  <arg name="ground_height" default="-1.0" />
+  <arg name="virtual_ceil_height" default="2.5" />
+  <arg name="use_global_guide" default="false" />
+  <arg name="lock_cruise_altitude" default="false" />
+  <arg name="control_points_distance" default="0.5" />
+  <arg name="optimization_control_point_bound" default="10.0" />
+  <arg name="trajectory_fit_clearance" default="0.0" />
+  <arg name="use_waypoint_generator" default="true" />
+  <arg name="max_contact_attempts" default="3" />
+  <arg name="contact_patch_size" default="0.45" />
+  <arg name="contact_safety_margin" default="0.25" />
+  <!-- Direct normal-retreat override used by both contact strategies. -->
+  <arg name="contact_recovery_enabled" default="false" />
+  <arg name="contact_recovery_speed" default="0.12" />
+  <arg name="active_touch_speed" default="0.20" />
+  <arg name="direct_motion_max_acc" default="0.40" />
 
   <!-- main algorithm params -->
   <include file="$(find plan_manage)/launch/kino_algorithm.xml">
@@ -34,8 +56,24 @@
     <arg name="fy" value="387.229248046875"/>
 
     <!-- maximum velocity and acceleration the drone will reach -->
-    <arg name="max_vel" value="3.0" />
-    <arg name="max_acc" value="2.0" />
+    <arg name="max_vel" value="$(arg max_vel)" />
+    <arg name="max_acc" value="$(arg max_acc)" />
+    <arg name="min_ray_length" value="$(arg min_ray_length)" />
+    <arg name="obstacles_inflation" value="$(arg obstacles_inflation)" />
+    <arg name="ground_height" value="$(arg ground_height)" />
+    <arg name="virtual_ceil_height" value="$(arg virtual_ceil_height)" />
+    <arg name="use_global_guide" value="$(arg use_global_guide)" />
+    <arg name="lock_cruise_altitude" value="$(arg lock_cruise_altitude)" />
+    <arg name="control_points_distance" value="$(arg control_points_distance)" />
+    <arg name="optimization_control_point_bound"
+         value="$(arg optimization_control_point_bound)" />
+    <arg name="trajectory_fit_clearance"
+         value="$(arg trajectory_fit_clearance)" />
+    <!-- The direct recovery is enabled only for contact_based/proposed. Use
+         the same switch to keep their special post-contact fit out of the
+         stock non_contact planning pipeline. -->
+    <arg name="contact_fit_fallback_enabled"
+         value="$(arg contact_recovery_enabled)" />
 
     <!-- 1: use 2D Nav Goal to select goal  -->
     <!-- 2: use global waypoints below  -->
@@ -66,9 +104,18 @@
 
     <remap from="/odom_world" to="$(arg odom_topic)"/>
     <param name="traj_server/time_forward" value="1.5" type="double"/>
+    <param name="contact_recovery/enabled"
+           value="$(arg contact_recovery_enabled)" type="bool"/>
+    <param name="contact_recovery/speed"
+           value="$(arg contact_recovery_speed)" type="double"/>
+    <param name="active_touch/speed"
+           value="$(arg active_touch_speed)" type="double"/>
+    <param name="direct_motion/max_acc"
+           value="$(arg direct_motion_max_acc)" type="double"/>
   </node>
 
-  <node pkg="waypoint_generator" name="waypoint_generator" type="waypoint_generator" output="screen">
+  <node if="$(arg use_waypoint_generator)" pkg="waypoint_generator"
+        name="waypoint_generator" type="waypoint_generator" output="screen">
     <remap from="~odom" to="$(arg odom_topic)"/>        
     <remap from="~goal" to="/move_base_simple/goal"/>
     <remap from="~traj_start_trigger" to="/traj_start_trigger" />
@@ -85,7 +132,12 @@
 
     <arg name="odometry_topic" value="$(arg odom_topic)" />
     <arg name="map_seed" value="$(arg map_seed)" />
+    <arg name="random_start" value="$(arg random_start)" />
     <arg name="glass_detectable" value="$(arg glass_detectable)" />
+    <arg name="benchmark_method" value="$(arg benchmark_method)" />
+    <arg name="max_contact_attempts" value="$(arg max_contact_attempts)" />
+    <arg name="contact_patch_size" value="$(arg contact_patch_size)" />
+    <arg name="contact_safety_margin" value="$(arg contact_safety_margin)" />
   </include>
 
 </launch>

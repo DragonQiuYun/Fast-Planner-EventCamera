@@ -52,7 +52,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
   cur_node->f_score = lambda_heu_ * getEuclHeu(cur_node->position, end_pt);
   cur_node->node_state = IN_OPEN_SET;
 
-  open_set_.push(cur_node);
+  open_set_.push({cur_node, cur_node->f_score, open_set_sequence_++});
   use_node_num_ += 1;
 
   if (dynamic) {
@@ -70,7 +70,14 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
   /* ---------- search loop ---------- */
   while (!open_set_.empty()) {
     /* ---------- get lowest f_score node ---------- */
-    cur_node = open_set_.top();
+    const OpenSetEntry0 entry = open_set_.top();
+    open_set_.pop();
+    cur_node = entry.node;
+    // Queue priorities are immutable snapshots. A lower-cost discovery adds
+    // a new entry; discard the old snapshot without ever mutating heap keys.
+    if (cur_node->node_state == IN_CLOSE_SET ||
+        entry.f_score > cur_node->f_score + 1e-9)
+      continue;
     // cout << "pos: " << cur_node->state.head(3).transpose() << endl;
     // cout << "time: " << cur_node->time << endl;
     // cout << "dist: " <<
@@ -95,7 +102,6 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
     }
 
     /* ---------- pop node and add to close set ---------- */
-    open_set_.pop();
     cur_node->node_state = IN_CLOSE_SET;
     iter_num_ += 1;
 
@@ -103,7 +109,7 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
 
     Eigen::Vector3d cur_pos = cur_node->position;
     Eigen::Vector3d pro_pos;
-    double pro_t;
+    double pro_t = cur_node->time + 1.0;
 
     vector<Eigen::Vector3d> inputs;
     Eigen::Vector3d d_pos;
@@ -120,16 +126,17 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
 
           /* ---------- check if in feasible space ---------- */
           /* inside map range */
-          if (pro_pos(0) <= origin_(0) || pro_pos(0) >= map_size_3d_(0) || pro_pos(1) <= origin_(1) ||
-              pro_pos(1) >= map_size_3d_(1) || pro_pos(2) <= origin_(2) ||
-              pro_pos(2) >= map_size_3d_(2)) {
+          const Eigen::Vector3d map_max = origin_ + map_size_3d_;
+          if (pro_pos(0) <= origin_(0) || pro_pos(0) >= map_max(0) ||
+              pro_pos(1) <= origin_(1) || pro_pos(1) >= map_max(1) ||
+              pro_pos(2) <= origin_(2) || pro_pos(2) >= map_max(2)) {
             // cout << "outside map" << endl;
             continue;
           }
 
           /* not in close set */
           Eigen::Vector3i pro_id = posToIndex(pro_pos);
-          int pro_t_id = timeToIndex(pro_t);
+          int pro_t_id = dynamic ? timeToIndex(pro_t) : 0;
 
           NodePtr pro_node =
               dynamic ? expanded_nodes_.find(pro_id, pro_t_id) : expanded_nodes_.find(pro_id);
@@ -139,19 +146,26 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
             continue;
           }
 
-          /* collision free */
-          // double dist = dynamic ?
-          // edt_environment_->evaluateCoarseEDT(pro_pos, cur_node->time + dt) :
-          //                         edt_environment_->evaluateCoarseEDT(pro_pos,
-          //                         -1.0);
-          double dist = edt_environment_->evaluateCoarseEDT(pro_pos, -1.0);
-          if (dist <= margin_) {
+          /* collision free
+           *
+           * Geometric A* is used as a full-map connectivity planner.  ESDF is
+           * only maintained in the camera-local update box, so querying ESDF
+           * here made distant room walls effectively unavailable.  The hard
+           * occupancy query includes body inflation, vertical flight bounds,
+           * and the persistent semantic layer for the whole room. */
+          const int occupied = edt_environment_->sdf_map_->hasSemanticMap()
+              ? edt_environment_->sdf_map_->getSemanticInflateOccupancy(pro_pos)
+              : edt_environment_->sdf_map_->getInflateOccupancy(pro_pos);
+          if (occupied != 0) {
             continue;
           }
 
           /* ---------- compute cost ---------- */
           double time_to_goal, tmp_g_score, tmp_f_score;
-          tmp_g_score = d_pos.squaredNorm() + cur_node->g_score;
+          // g and the Euclidean heuristic must use the same unit (metres).
+          // squaredNorm() made h dominate at sub-metre grid resolutions,
+          // turning the search into a greedy, wall-hugging zigzag.
+          tmp_g_score = d_pos.norm() + cur_node->g_score;
           tmp_f_score = tmp_g_score + lambda_heu_ * getEuclHeu(pro_pos, end_pt);
 
           if (pro_node == NULL) {
@@ -166,7 +180,8 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
               pro_node->time = cur_node->time + 1.0;
               pro_node->time_idx = timeToIndex(pro_node->time);
             }
-            open_set_.push(pro_node);
+            open_set_.push(
+                {pro_node, pro_node->f_score, open_set_sequence_++});
 
             if (dynamic)
               expanded_nodes_.insert(pro_id, pro_node->time, pro_node);
@@ -186,6 +201,10 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
               pro_node->g_score = tmp_g_score;
               pro_node->parent = cur_node;
               if (dynamic) pro_node->time = cur_node->time + 1.0;
+              // std::priority_queue has no decrease-key operation. Push an
+              // immutable priority snapshot and ignore the stale one later.
+              open_set_.push(
+                  {pro_node, pro_node->f_score, open_set_sequence_++});
             }
           } else {
             cout << "error type in searching: " << pro_node->node_state << endl;
@@ -199,6 +218,15 @@ int Astar::search(Eigen::Vector3d start_pt, Eigen::Vector3d end_pt, bool dynamic
   cout << "open set empty, no path!" << endl;
   cout << "use node num: " << use_node_num_ << endl;
   cout << "iter num: " << iter_num_ << endl;
+  ROS_ERROR_THROTTLE(
+      1.0,
+      "A* connectivity failure: start=(%.2f, %.2f, %.2f) occ=%d, "
+      "goal=(%.2f, %.2f, %.2f) occ=%d, semantic=%s",
+      start_pt.x(), start_pt.y(), start_pt.z(),
+      edt_environment_->sdf_map_->getSemanticInflateOccupancy(start_pt),
+      end_pt.x(), end_pt.y(), end_pt.z(),
+      edt_environment_->sdf_map_->getSemanticInflateOccupancy(end_pt),
+      edt_environment_->sdf_map_->hasSemanticMap() ? "yes" : "no");
   return NO_PATH;
 }
 
@@ -295,8 +323,10 @@ void Astar::reset() {
   expanded_nodes_.clear();
   path_nodes_.clear();
 
-  std::priority_queue<NodePtr, std::vector<NodePtr>, NodeComparator0> empty_queue;
+  std::priority_queue<OpenSetEntry0, std::vector<OpenSetEntry0>,
+                      NodeComparator0> empty_queue;
   open_set_.swap(empty_queue);
+  open_set_sequence_ = 0;
 
   for (int i = 0; i < use_node_num_; i++) {
     NodePtr node = path_node_pool_[i];
@@ -315,7 +345,17 @@ std::vector<NodePtr> Astar::getVisitedNodes() {
 }
 
 Eigen::Vector3i Astar::posToIndex(Eigen::Vector3d pt) {
-  Vector3i idx = ((pt - origin_) * inv_resolution_).array().floor().cast<int>();
+  // A route start may lie exactly on a voxel boundary (for example x=4.60 at
+  // 0.20 m resolution). Binary floating-point accumulation then represents
+  // some successive +0.20 steps just below the integer boundary. A raw floor
+  // maps two neighbors to the same index and skips the following index, which
+  // can disconnect an otherwise open indoor doorway. The epsilon is expressed
+  // in index units and is far smaller than any physical map tolerance.
+  constexpr double kVoxelIndexEpsilon = 1e-6;
+  Vector3i idx = (((pt - origin_) * inv_resolution_).array() +
+                  kVoxelIndexEpsilon)
+                     .floor()
+                     .cast<int>();
 
   // idx << floor((pt(0) - origin_(0)) * inv_resolution_), floor((pt(1) -
   // origin_(1)) * inv_resolution_),

@@ -28,6 +28,7 @@
 
 #include <Eigen/Eigen>
 #include <Eigen/StdVector>
+#include <algorithm>
 #include <cv_bridge/cv_bridge.h>
 #include <geometry_msgs/PoseStamped.h>
 #include <iostream>
@@ -35,6 +36,7 @@
 #include <nav_msgs/Odometry.h>
 #include <queue>
 #include <ros/ros.h>
+#include <std_msgs/Empty.h>
 #include <tuple>
 #include <visualization_msgs/Marker.h>
 
@@ -103,7 +105,8 @@ struct MappingParameters {
   int local_map_margin_;
 
   /* visualization and computation time display */
-  double esdf_slice_height_, visualization_truncate_height_, virtual_ceil_height_, ground_height_;
+  double esdf_slice_height_, visualization_truncate_height_;
+  double virtual_ceil_height_, ground_height_;
   bool show_esdf_time_, show_occ_time_;
 
   /* active mapping */
@@ -187,6 +190,8 @@ public:
   inline int getOccupancy(Eigen::Vector3d pos);
   inline int getOccupancy(Eigen::Vector3i id);
   inline int getInflateOccupancy(Eigen::Vector3d pos);
+  inline int getSemanticInflateOccupancy(Eigen::Vector3d pos);
+  inline bool hasSemanticMap();
 
   inline void boundIndex(Eigen::Vector3i& id);
   inline bool isUnknown(const Eigen::Vector3i& id);
@@ -241,6 +246,8 @@ private:
   void depthOdomCallback(const sensor_msgs::ImageConstPtr& img, const nav_msgs::OdometryConstPtr& odom);
   void depthCallback(const sensor_msgs::ImageConstPtr& img);
   void cloudCallback(const sensor_msgs::PointCloud2ConstPtr& img);
+  void semanticCloudCallback(const sensor_msgs::PointCloud2ConstPtr& cloud);
+  void routeResetCallback(const geometry_msgs::PoseStampedConstPtr& pose);
   void poseCallback(const geometry_msgs::PoseStampedConstPtr& pose);
   void odomCallback(const nav_msgs::OdometryConstPtr& odom);
 
@@ -277,8 +284,22 @@ private:
   SynchronizerImageOdom sync_image_odom_;
 
   ros::Subscriber indep_depth_sub_, indep_odom_sub_, indep_pose_sub_, indep_cloud_sub_;
+  ros::Subscriber semantic_cloud_sub_;
+  ros::Subscriber route_reset_sub_;
+  pcl::PointCloud<pcl::PointXYZ> semantic_occupied_cloud_;
+  // Full-map, persistent occupancy used by the global planner.  The ordinary
+  // occupancy_buffer_inflate_ is deliberately camera-local and is cleared as
+  // the vehicle moves, so it cannot by itself represent room connectivity.
+  std::vector<char> semantic_occupancy_buffer_;
+  size_t semantic_cloud_point_count_ = 0;
+  bool semantic_buffer_initialized_ = false;
+  // A contact update is not planning-ready until both the exact semantic
+  // occupancy layer and the optimizer's local ESDF contain the same points.
+  bool semantic_esdf_replan_pending_ = false;
+  bool route_cloud_refresh_pending_ = false;
+  bool route_esdf_refresh_pending_ = false;
   ros::Publisher map_pub_, esdf_pub_, map_inf_pub_, update_range_pub_;
-  ros::Publisher unknown_pub_, depth_pub_;
+  ros::Publisher unknown_pub_, depth_pub_, semantic_replan_pub_, route_map_ready_pub_;
   ros::Timer occ_timer_, esdf_timer_, vis_timer_;
 
   //
@@ -307,11 +328,24 @@ inline void SDFMap::boundIndex(Eigen::Vector3i& id) {
 }
 
 inline double SDFMap::getDistance(const Eigen::Vector3d& pos) {
+  // Treat the floor and flight ceiling as analytic signed-distance bounds.
+  // They constrain search/optimization without becoming visible occupancy
+  // planes in RViz.
+  const double map_top = mp_.map_origin_(2) + mp_.map_size_(2);
+  const double flight_top =
+      mp_.virtual_ceil_height_ > mp_.ground_height_
+          ? min(mp_.virtual_ceil_height_, map_top)
+          : map_top;
+  const double boundary_dist =
+      min(pos(2) - mp_.ground_height_, flight_top - pos(2));
+  if (boundary_dist <= 0.0) return boundary_dist;
+  if (!isInMap(pos)) return 0.0;
+
   Eigen::Vector3i id;
   posToIndex(pos, id);
   boundIndex(id);
 
-  return md_.distance_buffer_all_[toAddress(id)];
+  return min(md_.distance_buffer_all_[toAddress(id)], boundary_dist);
 }
 
 inline double SDFMap::getDistance(const Eigen::Vector3i& id) {
@@ -431,12 +465,53 @@ inline int SDFMap::getOccupancy(Eigen::Vector3d pos) {
 }
 
 inline int SDFMap::getInflateOccupancy(Eigen::Vector3d pos) {
-  if (!isInMap(pos)) return -1;
+  // Out-of-map space must be occupied. The original implementation returned
+  // -1 while Kinodynamic A* checked only for 1, allowing trajectories below
+  // the map. Reserve a body-radius margin at both vertical limits as well.
+  if (!isInMap(pos)) return 1;
+
+  const double map_top = mp_.map_origin_(2) + mp_.map_size_(2);
+  const double flight_top =
+      mp_.virtual_ceil_height_ > mp_.ground_height_
+          ? min(mp_.virtual_ceil_height_, map_top)
+          : map_top;
+  if (pos(2) <= mp_.ground_height_ + mp_.obstacles_inflation_ ||
+      pos(2) >= flight_top - mp_.obstacles_inflation_)
+    return 1;
 
   Eigen::Vector3i id;
   posToIndex(pos, id);
 
-  return int(md_.occupancy_buffer_inflate_[toAddress(id)]);
+  const int address = toAddress(id);
+  if (!semantic_occupancy_buffer_.empty() && semantic_occupancy_buffer_[address] != 0)
+    return 1;
+  return int(md_.occupancy_buffer_inflate_[address]);
+}
+
+inline int SDFMap::getSemanticInflateOccupancy(Eigen::Vector3d pos) {
+  // The full-map guide must not consume the camera-local cache: that cache is
+  // valid only around the current sensor pose and can contain stale voxels
+  // after a benchmark route reset. The persistent semantic layer contains the
+  // complete fixed map plus every committed glass/contact update.
+  if (!isInMap(pos)) return 1;
+
+  const double map_top = mp_.map_origin_(2) + mp_.map_size_(2);
+  const double flight_top =
+      mp_.virtual_ceil_height_ > mp_.ground_height_
+          ? min(mp_.virtual_ceil_height_, map_top)
+          : map_top;
+  if (pos(2) <= mp_.ground_height_ + mp_.obstacles_inflation_ ||
+      pos(2) >= flight_top - mp_.obstacles_inflation_)
+    return 1;
+
+  if (!semantic_buffer_initialized_) return getInflateOccupancy(pos);
+  Eigen::Vector3i id;
+  posToIndex(pos, id);
+  return semantic_occupancy_buffer_[toAddress(id)] != 0 ? 1 : 0;
+}
+
+inline bool SDFMap::hasSemanticMap() {
+  return semantic_buffer_initialized_;
 }
 
 inline int SDFMap::getOccupancy(Eigen::Vector3i id) {

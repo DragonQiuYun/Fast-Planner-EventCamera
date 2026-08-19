@@ -2,6 +2,7 @@
 #include <pcl/point_types.h>
 // #include <pcl/search/kdtree.h>
 #include <pcl/kdtree/kdtree_flann.h>
+#include <pcl/filters/voxel_grid.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <iostream>
 
@@ -12,6 +13,8 @@
 #include <ros/console.h>
 #include <ros/ros.h>
 #include <sensor_msgs/PointCloud2.h>
+#include <std_msgs/Empty.h>
+#include <std_msgs/Int32.h>
 #include <visualization_msgs/MarkerArray.h>
 #include <Eigen/Eigen>
 #include <algorithm>
@@ -35,7 +38,17 @@ ros::Publisher _local_map_pub;
 ros::Publisher _all_map_pub;
 ros::Publisher click_map_pub_;
 ros::Publisher glass_marker_pub_;
+ros::Publisher interaction_marker_pub_;
+ros::Publisher contact_count_pub_;
+ros::Publisher touch_count_pub_;
+ros::Publisher semantic_occupied_pub_;
+ros::Publisher resolution_event_pub_;
+ros::Publisher replan_signal_pub_;
+ros::Publisher replan_request_pub_;
+ros::Publisher passive_contact_event_pub_;
 ros::Subscriber _odom_sub;
+ros::Subscriber active_candidate_sub_;
+ros::Subscriber geometric_collision_request_sub_;
 
 vector<double> _state;
 
@@ -58,14 +71,28 @@ double wall_thickness_, wall_height_;
 double glass_sill_height_, glass_height_;
 double glass_thickness_;
 double glass_post_size_;
+double glass_seal_margin_;
 bool glass_detectable_;
+string benchmark_method_;
+double contact_patch_size_;
+double contact_safety_margin_;
+int max_contact_attempts_;
+int active_candidate_id_ = -1;
+double active_touch_start_sign_ = 1.0;
+bool active_touch_sign_initialized_ = false;
 
-// Fixed indoor layout: three columns by two rows form six connected rooms.
-constexpr int kRoomColumns = 3;
-constexpr int kRoomRows = 2;
-constexpr double kDoorWidth = 1.4;
-constexpr double kDoorHeight = 2.1;
-constexpr double kOpenWindowWidth = 1.4;
+// Square enclosure split into three connected room bands.
+constexpr int kRoomBands = 3;
+constexpr double kOuterSide = 16.0;
+constexpr double kDoorWidth = 1.5;
+constexpr double kDoorHeight = 2.25;
+// Top-view door positions: the lower partition keeps its left passage, while
+// the first partition counted from the top uses the requested right passage.
+constexpr double kLowerDoorCenter = -5.4;
+constexpr double kUpperDoorCenter = 5.4;
+// A wider framed square leaves room for the contact-based baseline to route
+// around one inflated local patch and touch a different part of the pane.
+constexpr double kCandidateWidth = 2.2;
 
 uniform_real_distribution<double> rand_radius_;
 uniform_real_distribution<double> rand_radius2_;
@@ -74,15 +101,45 @@ uniform_real_distribution<double> rand_z_;
 
 sensor_msgs::PointCloud2 globalMap_pcd;
 pcl::PointCloud<pcl::PointXYZ> cloudMap;
+pcl::PointCloud<pcl::PointXYZ> semantic_occupied_cloud_;
 
 sensor_msgs::PointCloud2 localMap_pcd;
 pcl::PointCloud<pcl::PointXYZ> clicked_cloud_;
 visualization_msgs::MarkerArray glass_markers_;
+visualization_msgs::MarkerArray interaction_markers_;
 
-// Add a solid, yaw-rotated box to the collision/sensor point cloud.
-void addBoxToCloud(const double cx, const double cy, const double length,
+enum BenchmarkMethod { STANDARD, NON_CONTACT, CONTACT_BASED, PROPOSED };
+BenchmarkMethod benchmark_mode_ = STANDARD;
+
+struct GlassSurface {
+  double cx;
+  double cy;
+  double width;
+  double height;
+  double yaw;
+  double z_bottom;
+  bool is_real_glass;
+  bool resolved;
+  bool approach_started;
+  bool contact_latched;
+  int contact_attempts;
+  int marker_id;
+  struct ContactSample {
+    double along;
+    double z;
+  };
+  vector<ContactSample> contact_samples;
+};
+
+vector<GlassSurface> glass_surfaces_;
+int contact_count_ = 0;
+int touch_count_ = 0;
+
+// Add a solid, yaw-rotated box to a selected collision cloud.
+void addBoxToCloud(pcl::PointCloud<pcl::PointXYZ>& target_cloud,
+                   const double cx, const double cy, const double length,
                    const double width, const double height, const double yaw,
-                   const double z_bottom = 0.0) {
+                   const double z_bottom) {
   const double c = cos(yaw);
   const double s = sin(yaw);
   const int nx = max(1, static_cast<int>(ceil(length / _resolution)));
@@ -98,16 +155,23 @@ void addBoxToCloud(const double cx, const double cy, const double length,
         point.x = cx + c * lx - s * ly;
         point.y = cy + s * lx + c * ly;
         point.z = z_bottom + height * iz / nz;
-        cloudMap.push_back(point);
+        target_cloud.push_back(point);
       }
     }
   }
 }
 
+void addBoxToCloud(const double cx, const double cy, const double length,
+                   const double width, const double height, const double yaw,
+                   const double z_bottom = 0.0) {
+  addBoxToCloud(cloudMap, cx, cy, length, width, height, yaw, z_bottom);
+}
+
 // Glass is physically thin, so sample it as a dense plane even when its real
 // thickness is smaller than the map resolution.
-void addGlassToCloud(const double cx, const double cy, const double width,
-                     const double height, const double yaw, const double z_bottom) {
+void addGlassToCloud(pcl::PointCloud<pcl::PointXYZ>& target_cloud, const double cx,
+                     const double cy, const double width, const double height,
+                     const double yaw, const double z_bottom) {
   const double c = cos(yaw);
   const double s = sin(yaw);
   const int nw = max(1, static_cast<int>(ceil(width / _resolution)));
@@ -120,34 +184,61 @@ void addGlassToCloud(const double cx, const double cy, const double width,
       point.x = cx + c * local_x;
       point.y = cy + s * local_x;
       point.z = z_bottom + height * ih / nh;
-      cloudMap.push_back(point);
+      target_cloud.push_back(point);
     }
   }
 }
 
-void addGlassMarker(const double cx, const double cy, const double width,
-                    const double height, const double yaw, const double z_bottom,
-                    const int id) {
+void addSealedSurfaceToCloud(pcl::PointCloud<pcl::PointXYZ>& target_cloud,
+                             const GlassSurface& surface) {
+  const double sealed_bottom = max(0.0, surface.z_bottom - glass_seal_margin_);
+  const double sealed_top = min(wall_height_, surface.z_bottom + surface.height +
+                                                  glass_seal_margin_);
+  addGlassToCloud(target_cloud, surface.cx, surface.cy,
+                  surface.width + 2.0 * glass_seal_margin_,
+                  sealed_top - sealed_bottom, surface.yaw, sealed_bottom);
+}
+
+void addGlassMarker(const GlassSurface& surface) {
+  if (benchmark_mode_ == STANDARD && !surface.is_real_glass) return;
   visualization_msgs::Marker marker;
   marker.header.frame_id = "world";
-  marker.ns = "glass_panels";
-  marker.id = id;
+  marker.ns = surface.is_real_glass ? "true_glass_candidates" : "false_positive_candidates";
+  marker.id = surface.marker_id;
   marker.type = visualization_msgs::Marker::CUBE;
   marker.action = visualization_msgs::Marker::ADD;
-  marker.pose.position.x = cx;
-  marker.pose.position.y = cy;
-  marker.pose.position.z = z_bottom + 0.5 * height;
-  marker.pose.orientation.z = sin(0.5 * yaw);
-  marker.pose.orientation.w = cos(0.5 * yaw);
-  marker.scale.x = width;
+  marker.pose.position.x = surface.cx;
+  marker.pose.position.y = surface.cy;
+  const double sealed_bottom = max(0.0, surface.z_bottom - glass_seal_margin_);
+  const double sealed_top = min(wall_height_, surface.z_bottom + surface.height +
+                                                  glass_seal_margin_);
+  marker.pose.position.z = 0.5 * (sealed_bottom + sealed_top);
+  marker.pose.orientation.z = sin(0.5 * surface.yaw);
+  marker.pose.orientation.w = cos(0.5 * surface.yaw);
+  marker.scale.x = surface.width + 2.0 * glass_seal_margin_;
   marker.scale.y = glass_thickness_;
-  marker.scale.z = height;
-  marker.color.r = 0.15;
-  marker.color.g = 0.75;
-  marker.color.b = 1.0;
-  marker.color.a = 0.35;
+  marker.scale.z = sealed_top - sealed_bottom;
+  marker.color.r = surface.is_real_glass ? 0.15 : 1.0;
+  marker.color.g = surface.is_real_glass ? 0.75 : 0.15;
+  marker.color.b = surface.is_real_glass ? 1.0 : 0.1;
+  // Marker text is also machine-readable state.  Unlike the transient
+  // resolution event, this marker array is latched and periodically
+  // republished, so a late runner can still recover the authoritative state.
+  marker.text = surface.resolved ? "resolved" : "unresolved";
+  if (benchmark_mode_ == PROPOSED && surface.resolved &&
+      !surface.is_real_glass)
+    marker.color.a = 0.08;
+  else if (benchmark_mode_ == CONTACT_BASED && surface.resolved)
+    marker.color.a = 0.85;
+  else
+    marker.color.a = 0.35;
   marker.lifetime = ros::Duration(0.0);
   glass_markers_.markers.push_back(marker);
+}
+
+void refreshGlassMarkers() {
+  glass_markers_.markers.clear();
+  for (const GlassSurface& surface : glass_surfaces_) addGlassMarker(surface);
 }
 
 enum OpeningType { DOOR, GLASS_WINDOW, OPEN_WINDOW };
@@ -160,6 +251,25 @@ struct WallOpening {
   OpeningType type;
 };
 
+void registerGlassSurface(const double cx, const double cy,
+                          const WallOpening& opening, const double yaw,
+                          const int marker_id) {
+  GlassSurface surface;
+  surface.cx = cx;
+  surface.cy = cy;
+  surface.width = opening.width;
+  surface.height = opening.height;
+  surface.yaw = yaw;
+  surface.z_bottom = opening.bottom;
+  surface.is_real_glass = opening.type == GLASS_WINDOW;
+  surface.resolved = benchmark_mode_ == STANDARD || benchmark_mode_ == NON_CONTACT;
+  surface.approach_started = false;
+  surface.contact_latched = false;
+  surface.contact_attempts = 0;
+  surface.marker_id = marker_id;
+  glass_surfaces_.push_back(surface);
+}
+
 bool isInsideOpening(const double local_x, const double z,
                      const vector<WallOpening>& openings) {
   for (const WallOpening& opening : openings) {
@@ -171,8 +281,9 @@ bool isInsideOpening(const double local_x, const double z,
   return false;
 }
 
-// Generate one continuous wall. Door and open-window volumes are left empty;
-// glass-window volumes are replaced by a thin detectable glass plane.
+// Generate one continuous wall. Candidate window volumes are left out of the
+// wall point cloud; each is registered separately as either real glass or a
+// traversable false positive.
 void addWallWithOpenings(const double cx, const double cy, const double length,
                          const double yaw, const vector<WallOpening>& openings,
                          int& glass_marker_id) {
@@ -201,17 +312,13 @@ void addWallWithOpenings(const double cx, const double cy, const double length,
   }
 
   for (const WallOpening& opening : openings) {
-    if (opening.type != GLASS_WINDOW) continue;
+    if (opening.type != GLASS_WINDOW && opening.type != OPEN_WINDOW) continue;
 
     const double window_x = cx + c * opening.center;
     const double window_y = cy + s * opening.center;
-    if (glass_detectable_)
-      addGlassToCloud(window_x, window_y, opening.width, opening.height, yaw,
-                      opening.bottom);
-    addGlassMarker(window_x, window_y, opening.width, opening.height, yaw,
-                   opening.bottom, glass_marker_id++);
+    registerGlassSurface(window_x, window_y, opening, yaw, glass_marker_id++);
 
-    // Fixed vertical posts on both sides of each pane.
+    // Both real glass and empty window frames have fixed side posts.
     const double post_directions[2] = {-1.0, 1.0};
     for (const double direction : post_directions) {
       const double post_local =
@@ -224,57 +331,343 @@ void addWallWithOpenings(const double cx, const double cy, const double length,
   }
 }
 
+bool shouldInitiallyOccupy(const GlassSurface& surface) {
+  if (benchmark_mode_ == NON_CONTACT) return true;
+  if (benchmark_mode_ == STANDARD)
+    return surface.is_real_glass && glass_detectable_;
+  return false;
+}
+
+void addInitialGlassSurfaces() {
+  for (GlassSurface& surface : glass_surfaces_) {
+    if (!shouldInitiallyOccupy(surface)) continue;
+    pcl::PointCloud<pcl::PointXYZ> surface_cloud;
+    addSealedSurfaceToCloud(surface_cloud, surface);
+    cloudMap += surface_cloud;
+  }
+  refreshGlassMarkers();
+}
+
+void buildInitialSemanticLayer() {
+  semantic_occupied_cloud_.clear();
+  if (benchmark_mode_ == STANDARD) return;
+
+  pcl::VoxelGrid<pcl::PointXYZ> voxel_filter;
+  voxel_filter.setInputCloud(cloudMap.makeShared());
+  voxel_filter.setLeafSize(0.25f, 0.25f, 0.25f);
+  voxel_filter.filter(semantic_occupied_cloud_);
+  semantic_occupied_cloud_.width = semantic_occupied_cloud_.points.size();
+  semantic_occupied_cloud_.height = 1;
+  semantic_occupied_cloud_.is_dense = true;
+  ROS_INFO("Persistent fixed/semantic layer contains %zu points",
+           semantic_occupied_cloud_.points.size());
+}
+
+void publishDynamicCloud(const pcl::PointCloud<pcl::PointXYZ>& delta) {
+  if (delta.empty()) return;
+
+  cloudMap += delta;
+  semantic_occupied_cloud_ += delta;
+  cloudMap.width = cloudMap.points.size();
+  cloudMap.height = 1;
+  cloudMap.is_dense = true;
+
+  sensor_msgs::PointCloud2 msg;
+  pcl::toROSMsg(delta, msg);
+  msg.header.frame_id = "world";
+  msg.header.stamp = ros::Time::now();
+  // pcl_render_node appends this message to its already cached global map.
+  click_map_pub_.publish(msg);
+
+  semantic_occupied_cloud_.width = semantic_occupied_cloud_.points.size();
+  semantic_occupied_cloud_.height = 1;
+  semantic_occupied_cloud_.is_dense = true;
+  pcl::toROSMsg(semantic_occupied_cloud_, msg);
+  msg.header.frame_id = "world";
+  msg.header.stamp = ros::Time::now();
+  semantic_occupied_pub_.publish(msg);
+}
+
+void publishResolutionEvent(const GlassSurface& surface) {
+  std_msgs::Int32 event;
+  event.data = surface.is_real_glass ? surface.marker_id + 1
+                                     : -(surface.marker_id + 1);
+  resolution_event_pub_.publish(event);
+}
+
+void addInteractionMarker(const GlassSurface& surface, const double along,
+                          const double z, const bool collision_detected) {
+  const double c = cos(surface.yaw);
+  const double s = sin(surface.yaw);
+  visualization_msgs::Marker marker;
+  marker.header.frame_id = "world";
+  marker.header.stamp = ros::Time::now();
+  marker.ns = benchmark_mode_ == PROPOSED ? "active_touches" : "passive_contacts";
+  marker.id = interaction_markers_.markers.size();
+  const bool passive_safety_cube =
+      benchmark_mode_ == CONTACT_BASED && collision_detected;
+  marker.type = passive_safety_cube ? visualization_msgs::Marker::CUBE
+                                    : visualization_msgs::Marker::SPHERE;
+  marker.action = visualization_msgs::Marker::ADD;
+  marker.pose.position.x = surface.cx + c * along;
+  marker.pose.position.y = surface.cy + s * along;
+  marker.pose.position.z = z;
+  marker.pose.orientation.w = 1.0;
+  const double marker_size = passive_safety_cube
+      ? contact_patch_size_ + 2.0 * contact_safety_margin_
+      : (collision_detected ? 0.22 : 0.16);
+  marker.scale.x = marker.scale.y = marker.scale.z = marker_size;
+  marker.color.r = collision_detected ? 1.0 : 0.2;
+  marker.color.g = collision_detected ? 0.55 : 1.0;
+  marker.color.b = collision_detected ? 0.0 : 0.25;
+  marker.color.a = 1.0;
+  marker.lifetime = ros::Duration(0.0);
+  interaction_markers_.markers.push_back(marker);
+}
+
+void recordPassiveContactCube(GlassSurface& surface, const double along,
+                              const double z) {
+  if (surface.resolved) return;
+
+  const double half_width = 0.5 * surface.width;
+  const double patch_along = max(-half_width, min(half_width, along));
+  const double patch_z = max(surface.z_bottom,
+      min(surface.z_bottom + surface.height, z));
+
+  surface.contact_latched = true;
+  ++surface.contact_attempts;
+  surface.contact_samples.push_back({patch_along, patch_z});
+
+  pcl::PointCloud<pcl::PointXYZ> delta;
+  const double c = cos(surface.yaw);
+  const double s = sin(surface.yaw);
+  const double patch_cx = surface.cx + c * patch_along;
+  const double patch_cy = surface.cy + s * patch_along;
+  // Every event comes from the measured safety-cube intersection during
+  // ordinary A* execution. There is no predefined contact point. Seed exactly
+  // one raw map voxel here; sampling all eight corners of a 0.10 m box can
+  // quantize into several neighboring voxels and make the patch unexpectedly
+  // large. SDFMap still expands this voxel by the vehicle safety radius.
+  pcl::PointXYZ contact_voxel;
+  contact_voxel.x = patch_cx;
+  contact_voxel.y = patch_cy;
+  contact_voxel.z = patch_z;
+  delta.push_back(contact_voxel);
+
+  if (surface.contact_attempts >= max_contact_attempts_) {
+    // Several independent passive contacts are treated as sufficient evidence
+    // that the visual candidate is a continuous glass pane. Keep the final
+    // local cube and conservatively fill the rest of the candidate.
+    addSealedSurfaceToCloud(delta, surface);
+    surface.resolved = true;
+    refreshGlassMarkers();
+  }
+  ++contact_count_;
+  ++touch_count_;
+  addInteractionMarker(surface, patch_along, patch_z, true);
+  // Enter collision post-processing before publishing the new semantic map.
+  // This prevents a fresh mission trajectory from racing the normal retreat.
+  std_msgs::Empty stop_msg;
+  replan_signal_pub_.publish(stop_msg);
+  std_msgs::Int32 event;
+  event.data = surface.marker_id;
+  passive_contact_event_pub_.publish(event);
+  if (!delta.empty()) publishDynamicCloud(delta);
+
+  if (surface.resolved)
+    ROS_WARN("[Fig7 contact_based] geometric collision %d/%d: maximum reached; closed the remaining candidate",
+             surface.contact_attempts, max_contact_attempts_);
+  else
+    ROS_WARN("[Fig7 contact_based] geometric collision %d/%d at "
+             "(along=%.2f, z=%.2f): added one %.2f m contact voxel "
+             "(%.2f m displayed safety footprint)",
+             surface.contact_attempts, max_contact_attempts_,
+             patch_along, patch_z,
+             contact_patch_size_,
+             contact_patch_size_ + 2.0 * contact_safety_margin_);
+}
+
+void resolveWholeCandidate(GlassSurface& surface, const double along,
+                           const double z) {
+  if (surface.resolved) return;
+
+  ++touch_count_;
+  if (surface.is_real_glass) {
+    pcl::PointCloud<pcl::PointXYZ> delta;
+    addSealedSurfaceToCloud(delta, surface);
+    publishDynamicCloud(delta);
+    ++contact_count_;
+    addInteractionMarker(surface, along, z, true);
+    ROS_WARN("[Fig7 proposed] touch %d confirmed real glass; added the whole surface",
+             touch_count_);
+  } else {
+    addInteractionMarker(surface, along, z, false);
+    ROS_WARN("[Fig7 proposed] touch %d found no contact; removed a visual false positive",
+             touch_count_);
+  }
+  surface.resolved = true;
+  refreshGlassMarkers();
+
+  publishResolutionEvent(surface);
+  active_candidate_id_ = -1;
+}
+
+void activeCandidateCallback(const std_msgs::Int32ConstPtr& msg) {
+  active_candidate_id_ = msg->data;
+  active_touch_sign_initialized_ = false;
+  if (active_candidate_id_ < 0) return;
+
+  for (GlassSurface& surface : glass_surfaces_) {
+    if (surface.marker_id != active_candidate_id_) continue;
+    surface.approach_started = true;
+    if (_state.size() >= 3) {
+      const double dx = _state[0] - surface.cx;
+      const double dy = _state[1] - surface.cy;
+      const double signed_distance =
+          -sin(surface.yaw) * dx + cos(surface.yaw) * dy;
+      active_touch_start_sign_ = signed_distance >= 0.0 ? 1.0 : -1.0;
+      active_touch_sign_initialized_ = true;
+    }
+    ROS_INFO("[Fig7 proposed] active touch selected candidate %d",
+             active_candidate_id_);
+    return;
+  }
+}
+
+// The trajectory runner is the only real-glass collision detector. This map
+// callback only commits the result: a local cube for contact_based, or the
+// complete visual surface after one proposed active touch.
+void geometricCollisionRequestCallback(const std_msgs::Int32ConstPtr& msg) {
+  if ((benchmark_mode_ != CONTACT_BASED && benchmark_mode_ != PROPOSED) ||
+      !_map_ok || _state.size() < 3)
+    return;
+
+  for (GlassSurface& surface : glass_surfaces_) {
+    if (surface.marker_id != msg->data) continue;
+    // A collision request is idempotent.  If the map already committed this
+    // proposed candidate, replay its result instead of silently dropping the
+    // request and leaving the runner in an unresolved loop.
+    if (surface.resolved) {
+      if (benchmark_mode_ == PROPOSED) publishResolutionEvent(surface);
+      ROS_WARN("[%s map] candidate %d was already committed; replayed state",
+               benchmark_method_.c_str(), surface.marker_id);
+      return;
+    }
+    if (!surface.is_real_glass) return;
+
+    const double c = cos(surface.yaw);
+    const double s = sin(surface.yaw);
+    const double dx = _state[0] - surface.cx;
+    const double dy = _state[1] - surface.cy;
+    const double along = c * dx + s * dy;
+    if (benchmark_mode_ == CONTACT_BASED) {
+      ROS_WARN("[contact_based map] candidate %d at (%.2f, %.2f, %.2f); "
+               "recording one local occupied cube",
+               surface.marker_id, _state[0], _state[1], _state[2]);
+      recordPassiveContactCube(surface, along, _state[2]);
+    } else {
+      ROS_WARN("[proposed map] one active collision confirmed candidate %d at "
+               "(%.2f, %.2f, %.2f); occupying the complete surface",
+               surface.marker_id, _state[0], _state[1], _state[2]);
+      resolveWholeCandidate(surface, along, _state[2]);
+    }
+    return;
+  }
+}
+
+void processGlassInteractions(const nav_msgs::Odometry& odom) {
+  // Real-glass confirmation is request-driven by the runner's virtual cube.
+  // This odometry path only resolves a proposed false positive after the
+  // active touch trajectory has crossed the empty candidate plane.
+  if (!_map_ok || benchmark_mode_ != PROPOSED) return;
+
+  const double x = odom.pose.pose.position.x;
+  const double y = odom.pose.pose.position.y;
+  const double z = odom.pose.pose.position.z;
+
+  for (GlassSurface& surface : glass_surfaces_) {
+    if (benchmark_mode_ == PROPOSED && surface.resolved) continue;
+    if (benchmark_mode_ == PROPOSED &&
+        surface.marker_id != active_candidate_id_)
+      continue;
+
+    const double c = cos(surface.yaw);
+    const double s = sin(surface.yaw);
+    const double dx = x - surface.cx;
+    const double dy = y - surface.cy;
+    const double along = c * dx + s * dy;
+    const double normal_distance = -s * dx + c * dy;
+    if (benchmark_mode_ == PROPOSED && !active_touch_sign_initialized_) {
+      active_touch_start_sign_ = normal_distance >= 0.0 ? 1.0 : -1.0;
+      active_touch_sign_initialized_ = true;
+    }
+    const bool inside_surface =
+        fabs(along) <= 0.5 * surface.width + 0.12 &&
+        z >= surface.z_bottom - 0.12 &&
+        z <= surface.z_bottom + surface.height + 0.12;
+    if (!inside_surface) continue;
+
+    if (!surface.approach_started) continue;
+
+    if (!surface.is_real_glass &&
+        normal_distance * active_touch_start_sign_ <= -0.60) {
+      // No contact after crossing the candidate plane: invalidate the whole
+      // visual surface only after the touch trajectory reaches the far side.
+      resolveWholeCandidate(surface, along, z);
+    }
+  }
+}
+
 void GenerateStructuredObstacles() {
-  const double horizontal_length = 18.0;
-  const double vertical_length = 10.0;
-  const double glass_width = 1.5;
   int glass_marker_id = 0;
 
-  const WallOpening glass_left =
-      {-4.0, glass_width, glass_sill_height_, glass_height_, GLASS_WINDOW};
-  const WallOpening glass_right =
-      {4.0, glass_width, glass_sill_height_, glass_height_, GLASS_WINDOW};
-  const WallOpening glass_center =
-      {0.0, glass_width, glass_sill_height_, glass_height_, GLASS_WINDOW};
-  const WallOpening open_left =
-      {-4.0, kOpenWindowWidth, glass_sill_height_, glass_height_, OPEN_WINDOW};
-  const WallOpening open_right =
-      {4.0, kOpenWindowWidth, glass_sill_height_, glass_height_, OPEN_WINDOW};
-  const WallOpening door_left = {-6.0, kDoorWidth, 0.0, kDoorHeight, DOOR};
-  const WallOpening door_center = {0.0, kDoorWidth, 0.0, kDoorHeight, DOOR};
-  const WallOpening door_right = {6.0, kDoorWidth, 0.0, kDoorHeight, DOOR};
-  const WallOpening door_lower = {-2.0, kDoorWidth, 0.0, kDoorHeight, DOOR};
-  const WallOpening door_upper = {2.0, kDoorWidth, 0.0, kDoorHeight, DOOR};
+  const WallOpening lower_door =
+      {kLowerDoorCenter, kDoorWidth, 0.0, kDoorHeight, DOOR};
+  const WallOpening upper_door =
+      {kUpperDoorCenter, kDoorWidth, 0.0, kDoorHeight, DOOR};
+  const WallOpening true_left =
+      {-3.2, kCandidateWidth, glass_sill_height_, glass_height_, GLASS_WINDOW};
+  const WallOpening true_center =
+      {0.0, kCandidateWidth, glass_sill_height_, glass_height_, GLASS_WINDOW};
+  const WallOpening true_right =
+      {3.2, kCandidateWidth, glass_sill_height_, glass_height_, GLASS_WINDOW};
+  const WallOpening false_left =
+      {-3.2, kCandidateWidth, glass_sill_height_, glass_height_, OPEN_WINDOW};
+  const WallOpening false_center =
+      {0.0, kCandidateWidth, glass_sill_height_, glass_height_, OPEN_WINDOW};
+  const WallOpening false_right =
+      {3.2, kCandidateWidth, glass_sill_height_, glass_height_, OPEN_WINDOW};
 
-  // Outer enclosure. These panes face the exterior and remain obstacles.
-  addWallWithOpenings(0.0, -5.0, horizontal_length, 0.0,
-                      {glass_left, glass_right}, glass_marker_id);
-  addWallWithOpenings(0.0, 5.0, horizontal_length, 0.0,
-                      {glass_left, glass_right}, glass_marker_id);
-  addWallWithOpenings(-9.0, 0.0, vertical_length, M_PI_2, {glass_center},
+  // Closed square outer room. Vertical flight limits are enforced directly by
+  // SDFMap queries, so no floor/ceiling point-cloud planes are generated.
+  addWallWithOpenings(0.0, -0.5 * kOuterSide, kOuterSide, 0.0, {},
                       glass_marker_id);
-  addWallWithOpenings(9.0, 0.0, vertical_length, M_PI_2, {glass_center},
+  addWallWithOpenings(0.0, 0.5 * kOuterSide, kOuterSide, 0.0, {},
                       glass_marker_id);
-
-  // Horizontal partition connects the lower and upper row through three doors.
-  // It also contains one glass window and one freely traversable open window.
-  addWallWithOpenings(0.0, 0.0, horizontal_length, 0.0,
-                      {door_left, door_center, door_right, glass_left, open_right},
+  addWallWithOpenings(-0.5 * kOuterSide, 0.0, kOuterSide, M_PI_2, {},
                       glass_marker_id);
-
-  // Two vertical partitions connect adjacent columns. Each has two doors plus
-  // one glass window and one open window as alternative elevated passages.
-  addWallWithOpenings(-3.0, 0.0, vertical_length, M_PI_2,
-                      {door_lower, door_upper, glass_left, open_right},
+  addWallWithOpenings(0.5 * kOuterSide, 0.0, kOuterSide, M_PI_2, {},
                       glass_marker_id);
-  addWallWithOpenings(3.0, 0.0, vertical_length, M_PI_2,
-                      {door_lower, door_upper, open_left, glass_right},
+  // Two full internal partitions form three room bands. Every framed square is
+  // visually suspected glass. In top view the upper passage is on the right
+  // and the lower passage remains on the left.
+  addWallWithOpenings(0.0, -2.7, kOuterSide, 0.0,
+                      {lower_door, true_left, false_center, true_right},
+                      glass_marker_id);
+  addWallWithOpenings(0.0, 2.7, kOuterSide, 0.0,
+                      {upper_door, false_left, true_center, false_right},
                       glass_marker_id);
 
-  ROS_INFO("Generated a %d x %d indoor map: %d rooms, 7 doors, %d glass windows, "
-           "3 open windows (glass detection: %s)",
-           kRoomColumns, kRoomRows, kRoomColumns * kRoomRows, glass_marker_id,
-           glass_detectable_ ? "on" : "off");
+  addInitialGlassSurfaces();
+
+  const int true_glass_count = count_if(
+      glass_surfaces_.begin(), glass_surfaces_.end(),
+      [](const GlassSurface& surface) { return surface.is_real_glass; });
+  ROS_INFO("Generated a square indoor map: %d room bands, 2 doors, %d true "
+           "glass surfaces, %d visual false positives (Fig7 method: %s)",
+           kRoomBands, true_glass_count,
+           static_cast<int>(glass_surfaces_.size()) - true_glass_count,
+           benchmark_method_.c_str());
 }
 
 void RandomMapGenerate() {
@@ -384,6 +777,7 @@ void RandomMapGenerate() {
   cloudMap.width = cloudMap.points.size();
   cloudMap.height = 1;
   cloudMap.is_dense = true;
+  buildInitialSemanticLayer();
 
   ROS_WARN("Finished generate random map ");
 
@@ -405,6 +799,7 @@ void rcvOdometryCallbck(const nav_msgs::Odometry odom) {
             0.0,
             0.0,
             0.0};
+  processGlassInteractions(odom);
 }
 
 void pubSensedPoints() {
@@ -413,6 +808,18 @@ void pubSensedPoints() {
   globalMap_pcd.header.frame_id = "world";
   _all_map_pub.publish(globalMap_pcd);
   glass_marker_pub_.publish(glass_markers_);
+  interaction_marker_pub_.publish(interaction_markers_);
+  std_msgs::Int32 contact_msg;
+  contact_msg.data = contact_count_;
+  contact_count_pub_.publish(contact_msg);
+  std_msgs::Int32 touch_msg;
+  touch_msg.data = touch_count_;
+  touch_count_pub_.publish(touch_msg);
+  sensor_msgs::PointCloud2 semantic_msg;
+  pcl::toROSMsg(semantic_occupied_cloud_, semantic_msg);
+  semantic_msg.header.frame_id = "world";
+  semantic_msg.header.stamp = ros::Time::now();
+  semantic_occupied_pub_.publish(semantic_msg);
   // }
 
   return;
@@ -497,9 +904,24 @@ int main(int argc, char** argv) {
   _all_map_pub = n.advertise<sensor_msgs::PointCloud2>("/map_generator/global_cloud", 1);
   glass_marker_pub_ =
       n.advertise<visualization_msgs::MarkerArray>("/map_generator/glass", 1, true);
+  interaction_marker_pub_ =
+      n.advertise<visualization_msgs::MarkerArray>("/fig7/interactions", 1, true);
+  contact_count_pub_ = n.advertise<std_msgs::Int32>("/fig7/contact_count", 1, true);
+  touch_count_pub_ = n.advertise<std_msgs::Int32>("/fig7/touch_count", 1, true);
+  semantic_occupied_pub_ =
+      n.advertise<sensor_msgs::PointCloud2>("/fig7/occupied_surfaces", 1, true);
+  resolution_event_pub_ =
+      n.advertise<std_msgs::Int32>("/fig7/resolution_event", 10, true);
+  replan_signal_pub_ = n.advertise<std_msgs::Empty>("/planning/replan", 10);
+  replan_request_pub_ =
+      n.advertise<std_msgs::Empty>("/fig7/replan_request", 10);
+  passive_contact_event_pub_ =
+      n.advertise<std_msgs::Int32>("/fig7/passive_contact_event", 10);
 
-  _odom_sub = n.subscribe("odometry", 50, rcvOdometryCallbck);
-
+  // Collision detection needs the newest pose, not a backlog of stale poses.
+  _odom_sub = n.subscribe("odometry", 1, rcvOdometryCallbck);
+  active_candidate_sub_ =
+      n.subscribe("/fig7/active_candidate", 1, activeCandidateCallback);
   click_map_pub_ =
       n.advertise<sensor_msgs::PointCloud2>("/pcl_render_node/local_map", 1);
   // ros::Subscriber click_sub = n.subscribe("/goal", 10, clickCallback);
@@ -523,7 +945,36 @@ int main(int argc, char** argv) {
   n.param("Glass/height", glass_height_, 1.5);
   n.param("Glass/thickness", glass_thickness_, 0.012);
   n.param("Glass/post_size", glass_post_size_, 0.15);
+  n.param("Glass/seal_margin", glass_seal_margin_, 0.15);
   n.param("Glass/detectable", glass_detectable_, true);
+  n.param<string>("Benchmark/method", benchmark_method_, "standard");
+  n.param("Benchmark/contact_patch_size", contact_patch_size_, 0.45);
+  n.param("Benchmark/contact_safety_margin", contact_safety_margin_, 0.25);
+  n.param("Benchmark/max_contact_attempts", max_contact_attempts_, 3);
+
+  if (benchmark_method_ == "non_contact") {
+    benchmark_mode_ = NON_CONTACT;
+  } else if (benchmark_method_ == "contact_based") {
+    benchmark_mode_ = CONTACT_BASED;
+  } else if (benchmark_method_ == "proposed") {
+    benchmark_mode_ = PROPOSED;
+  } else {
+    if (benchmark_method_ != "standard")
+      ROS_WARN("Unknown Benchmark/method '%s'; falling back to standard",
+               benchmark_method_.c_str());
+    benchmark_method_ = "standard";
+    benchmark_mode_ = STANDARD;
+  }
+
+  // Both contact strategies receive geometric decisions from the runner;
+  // non_contact has no collision-detection ROS path at all.
+  if (benchmark_mode_ == CONTACT_BASED || benchmark_mode_ == PROPOSED) {
+    geometric_collision_request_sub_ = n.subscribe(
+        "/fig7/geometric_collision_request", 10,
+        geometricCollisionRequestCallback);
+    ROS_INFO("[%s] map commit receiver enabled (geometric detector is in the runner)",
+             benchmark_method_.c_str());
+  }
 
   wall_thickness_ = max(_resolution, wall_thickness_);
   wall_height_ = max(_resolution, min(_z_size, wall_height_));
@@ -532,6 +983,10 @@ int main(int argc, char** argv) {
       max(_resolution, min(wall_height_ - glass_sill_height_, glass_height_));
   glass_thickness_ = max(0.001, glass_thickness_);
   glass_post_size_ = max(_resolution, glass_post_size_);
+  glass_seal_margin_ = max(_resolution, glass_seal_margin_);
+  contact_patch_size_ = max(_resolution, contact_patch_size_);
+  contact_safety_margin_ = max(0.0, contact_safety_margin_);
+  max_contact_attempts_ = max(1, max_contact_attempts_);
 
   n.param("ObstacleShape/lower_rad", _w_l, 0.3);
   n.param("ObstacleShape/upper_rad", _w_h, 0.8);
@@ -546,6 +1001,7 @@ int main(int argc, char** argv) {
 
   n.param("sensing/radius", _sensing_range, 10.0);
   n.param("sensing/rate", _sense_rate, 10.0);
+  _sense_rate = max(1.0, _sense_rate);
 
   _x_l = -_x_size / 2.0;
   _x_h = +_x_size / 2.0;
@@ -568,11 +1024,17 @@ int main(int argc, char** argv) {
 
   RandomMapGenerate();
 
-  ros::Rate loop_rate(_sense_rate);
+  const double callback_rate = _sense_rate;
+  ros::Rate loop_rate(callback_rate);
+  ros::Time next_map_publish(0);
 
   while (ros::ok()) {
-    pubSensedPoints();
     ros::spinOnce();
+    const ros::Time now = ros::Time::now();
+    if (next_map_publish.isZero() || now >= next_map_publish) {
+      pubSensedPoints();
+      next_map_publish = now + ros::Duration(1.0 / _sense_rate);
+    }
     loop_rate.sleep();
   }
 }

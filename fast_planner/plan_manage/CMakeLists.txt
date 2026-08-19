@@ -21,6 +21,8 @@ find_package(catkin REQUIRED COMPONENTS
   traj_utils
   message_generation
   cv_bridge
+  nav_msgs
+  visualization_msgs
 )
 
 # Generate messages in the 'msg' folder
@@ -40,7 +42,7 @@ generate_messages(
 catkin_package(
  INCLUDE_DIRS include
  LIBRARIES plan_manage
- CATKIN_DEPENDS plan_env path_searching bspline bspline_opt traj_utils message_runtime
+ CATKIN_DEPENDS plan_env path_searching bspline bspline_opt traj_utils message_runtime nav_msgs visualization_msgs
 #  DEPENDS system_lib
 )
 
@@ -67,4 +69,6 @@ add_executable(traj_server src/traj_server.cpp)
 target_link_libraries(traj_server ${catkin_LIBRARIES})
 add_dependencies(traj_server ${${PROJECT_NAME}_EXPORTED_TARGETS})
 
-
+add_executable(fig7_goal_runner src/fig7_goal_runner.cpp)
+target_link_libraries(fig7_goal_runner ${catkin_LIBRARIES})
+add_dependencies(fig7_goal_runner ${${PROJECT_NAME}_EXPORTED_TARGETS})

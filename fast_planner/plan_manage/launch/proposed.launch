@@ -1,0 +1,24 @@
+<launch>
+  <arg name="map_seed" default="7"/>
+  <arg name="route_id" default="0"/>
+  <arg name="drone_collision_box_size" default="1.00"/>
+  <arg name="touch_speed" default="0.20"/>
+  <arg name="passive_retreat_distance" default="1.20"/>
+  <arg name="trajectory_fit_clearance" default="0.10"/>
+  <include file="$(find plan_manage)/launch/navigation_benchmark.launch">
+    <arg name="method" value="proposed"/>
+    <arg name="map_seed" value="$(arg map_seed)"/>
+    <arg name="route_id" value="$(arg route_id)"/>
+    <!-- Proposed reuses the virtual-cube detector and direct normal recovery,
+         but its first collision confirms the complete candidate surface. -->
+    <arg name="drone_collision_box_size"
+         value="$(arg drone_collision_box_size)"/>
+    <arg name="touch_speed" value="$(arg touch_speed)"/>
+    <arg name="contact_recovery_enabled" value="true"/>
+    <arg name="contact_recovery_speed" value="0.12"/>
+    <arg name="passive_retreat_distance"
+         value="$(arg passive_retreat_distance)"/>
+    <arg name="trajectory_fit_clearance"
+         value="$(arg trajectory_fit_clearance)"/>
+  </include>
+</launch>

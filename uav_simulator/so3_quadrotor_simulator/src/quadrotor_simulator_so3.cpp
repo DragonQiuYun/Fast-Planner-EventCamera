@@ -1,10 +1,16 @@
 #include <Eigen/Geometry>
+#include <geometry_msgs/PoseStamped.h>
 #include <nav_msgs/Odometry.h>
 #include <quadrotor_msgs/SO3Command.h>
 #include <quadrotor_simulator/Quadrotor.h>
 #include <ros/ros.h>
 #include <sensor_msgs/Imu.h>
+#include <std_msgs/Empty.h>
 #include <uav_utils/geometry_utils.h>
+
+#include <algorithm>
+#include <cmath>
+#include <random>
 
 typedef struct _Control
 {
@@ -30,6 +36,9 @@ typedef struct _Disturbance
 
 static Command     command;
 static Disturbance disturbance;
+static bool        command_received = false;
+static bool        route_reset_requested = false;
+static Eigen::Vector3d route_reset_position = Eigen::Vector3d::Zero();
 
 void stateToOdomMsg(const QuadrotorSimulator::Quadrotor::State& state,
                     nav_msgs::Odometry&                         odom);
@@ -146,7 +155,7 @@ getControl(const QuadrotorSimulator::Quadrotor& quad, const Command& cmd)
   w_sq[2] = force / (4 * kf) + M1 / (2 * d * kf) - M3 / (4 * km);
   w_sq[3] = force / (4 * kf) - M1 / (2 * d * kf) - M3 / (4 * km);
 
-  Control control;
+  Control control = {};
   for (int i = 0; i < 4; i++)
   {
     if (w_sq[i] < 0)
@@ -160,6 +169,7 @@ getControl(const QuadrotorSimulator::Quadrotor& quad, const Command& cmd)
 static void
 cmd_callback(const quadrotor_msgs::SO3Command::ConstPtr& cmd)
 {
+  command_received         = true;
   command.force[0]         = cmd->force.x;
   command.force[1]         = cmd->force.y;
   command.force[2]         = cmd->force.z;
@@ -196,6 +206,22 @@ moment_disturbance_callback(const geometry_msgs::Vector3::ConstPtr& m)
   disturbance.m(2) = m->z;
 }
 
+static void
+route_reset_callback(const geometry_msgs::PoseStamped::ConstPtr& msg)
+{
+  const Eigen::Vector3d requested(msg->pose.position.x,
+                                  msg->pose.position.y,
+                                  msg->pose.position.z);
+  if (!requested.allFinite() || requested.z() <= 0.0)
+  {
+    ROS_ERROR("Reject invalid route reset pose (%.3f, %.3f, %.3f)",
+              requested.x(), requested.y(), requested.z());
+    return;
+  }
+  route_reset_position = requested;
+  route_reset_requested = true;
+}
+
 int
 main(int argc, char** argv)
 {
@@ -205,6 +231,8 @@ main(int argc, char** argv)
 
   ros::Publisher  odom_pub = n.advertise<nav_msgs::Odometry>("odom", 100);
   ros::Publisher  imu_pub  = n.advertise<sensor_msgs::Imu>("imu", 10);
+  ros::Publisher route_reset_applied_pub =
+    n.advertise<std_msgs::Empty>("/route/reset_applied", 1, true);
   ros::Subscriber cmd_sub =
     n.subscribe("cmd", 100, &cmd_callback, ros::TransportHints().tcpNoDelay());
   ros::Subscriber f_sub =
@@ -213,6 +241,9 @@ main(int argc, char** argv)
   ros::Subscriber m_sub =
     n.subscribe("moment_disturbance", 100, &moment_disturbance_callback,
                 ros::TransportHints().tcpNoDelay());
+  ros::Subscriber route_reset_sub =
+    n.subscribe("/route/reset_pose", 1, &route_reset_callback,
+                ros::TransportHints().tcpNoDelay());
 
   QuadrotorSimulator::Quadrotor quad;
   double                        _init_x, _init_y, _init_z;
@@ -220,8 +251,36 @@ main(int argc, char** argv)
   n.param("simulator/init_state_y", _init_y, 0.0);
   n.param("simulator/init_state_z", _init_z, 1.0);
 
+  bool random_start;
+  int random_seed;
+  double start_x_min, start_x_max, start_y_min, start_y_max;
+  n.param("simulator/random_start", random_start, false);
+  n.param("simulator/random_seed", random_seed, 7);
+  n.param("simulator/start_x_min", start_x_min, 5.8);
+  n.param("simulator/start_x_max", start_x_max, 6.4);
+  n.param("simulator/start_y_min", start_y_min, -6.4);
+  n.param("simulator/start_y_max", start_y_max, -5.8);
+  if (random_start) {
+    std::mt19937 generator(static_cast<unsigned int>(random_seed));
+    std::uniform_real_distribution<double> start_x_distribution(
+        std::min(start_x_min, start_x_max), std::max(start_x_min, start_x_max));
+    std::uniform_real_distribution<double> start_y_distribution(
+        std::min(start_y_min, start_y_max), std::max(start_y_min, start_y_max));
+    _init_x = start_x_distribution(generator);
+    _init_y = start_y_distribution(generator);
+    ROS_INFO("Randomized lower-right start (seed=%d): (%.3f, %.3f, %.3f)",
+             random_seed, _init_x, _init_y, _init_z);
+  }
+
   Eigen::Vector3d position = Eigen::Vector3d(_init_x, _init_y, _init_z);
   quad.setStatePos(position);
+
+  bool hold_initial_pose_until_command;
+  n.param("simulator/hold_initial_pose_until_command",
+          hold_initial_pose_until_command, true);
+  ROS_INFO("Simulator state initialized at (%.3f, %.3f, %.3f); startup lock: %s",
+           _init_x, _init_y, _init_z,
+           hold_initial_pose_until_command ? "enabled" : "disabled");
 
   double simulation_rate;
   n.param("rate/simulation", simulation_rate, 1000.0);
@@ -239,7 +298,7 @@ main(int argc, char** argv)
   ros::Rate    r(simulation_rate);
   const double dt = 1 / simulation_rate;
 
-  Control control;
+  Control control = {};
 
   nav_msgs::Odometry odom_msg;
   odom_msg.header.frame_id = "/simulator";
@@ -248,10 +307,13 @@ main(int argc, char** argv)
   sensor_msgs::Imu imu;
   imu.header.frame_id = "/simulator";
 
-  /*
+  // Before Fast-Planner publishes its first trajectory, SO3Control has not yet
+  // received a position command. Initialize the low-level command to exact
+  // hover thrust so the vehicle stays at init_state_z instead of falling to
+  // z=0 and making the planner's start state immediately infeasible.
   command.force[0] = 0;
   command.force[1] = 0;
-  command.force[2] = quad.getMass()*quad.getGravity() + 0.1;
+  command.force[2] = quad.getMass() * quad.getGravity();
   command.qx = 0;
   command.qy = 0;
   command.qz = 0;
@@ -262,12 +324,93 @@ main(int argc, char** argv)
   command.kOm[0] = 0.15;
   command.kOm[1] = 0.15;
   command.kOm[2] = 0.15;
-  */
+  command.current_yaw = 0.0;
+  command.use_external_yaw = false;
+  disturbance.f.setZero();
+  disturbance.m.setZero();
+  ROS_INFO("Holding initial altitude %.2f m until the first trajectory command",
+           _init_z);
 
   ros::Time next_odom_pub_time = ros::Time::now();
+  int valid_startup_command_count = 0;
+  const int required_startup_command_count =
+      std::max(20, static_cast<int>(std::ceil(0.20 * simulation_rate)));
+  bool startup_lock_released = !hold_initial_pose_until_command;
+  ros::Time route_reset_hold_until(0);
   while (n.ok())
   {
     ros::spinOnce();
+
+    if (route_reset_requested)
+    {
+      position = route_reset_position;
+      const double hover_rpm = std::sqrt(
+          quad.getMass() * quad.getGravity() /
+          (4.0 * quad.getPropellerThrustCoefficient()));
+      QuadrotorSimulator::Quadrotor::State reset_state = quad.getState();
+      reset_state.x = position;
+      reset_state.v.setZero();
+      reset_state.R.setIdentity();
+      reset_state.omega.setZero();
+      // setState also carries the motor state. Keeping the preceding route's
+      // RPM here creates a vertical kick as soon as the pose lock is released.
+      reset_state.motor_rpm.setConstant(hover_rpm);
+      quad.setState(reset_state);
+      quad.setInput(hover_rpm, hover_rpm, hover_rpm, hover_rpm);
+      for (int i = 0; i < 4; ++i) control.rpm[i] = hover_rpm;
+
+      // Discard the preceding trajectory's desired attitude/thrust as well.
+      // SO3Control will shortly overwrite this with the reset hover command.
+      command.force[0] = 0.0;
+      command.force[1] = 0.0;
+      command.force[2] = quad.getMass() * quad.getGravity();
+      command.qx = command.qy = command.qz = 0.0;
+      command.qw = 1.0;
+      command.current_yaw = 0.0;
+      disturbance.f.setZero();
+      disturbance.m.setZero();
+      route_reset_hold_until = ros::Time::now() + ros::Duration(0.50);
+      route_reset_requested = false;
+      std_msgs::Empty applied;
+      route_reset_applied_pub.publish(applied);
+      ROS_WARN("Route state reset to (%.3f, %.3f, %.3f)",
+               position.x(), position.y(), position.z());
+    }
+
+    if (hold_initial_pose_until_command && !startup_lock_released)
+    {
+      const double force_norm = std::sqrt(
+          command.force[0] * command.force[0] +
+          command.force[1] * command.force[1] +
+          command.force[2] * command.force[2]);
+      const double min_hover_force =
+          0.50 * quad.getMass() * quad.getGravity();
+      const bool valid_command =
+          command_received && std::isfinite(force_norm) &&
+          force_norm >= min_hover_force;
+      valid_startup_command_count =
+          valid_command ? valid_startup_command_count + 1 : 0;
+
+      // Do not release the vehicle after a single zero/uninitialized SO3
+      // message. Wait for a short sequence of valid hover-thrust commands.
+      if (valid_startup_command_count >= required_startup_command_count)
+      {
+        startup_lock_released = true;
+        ROS_INFO("Startup pose lock released after stable SO3 hover commands");
+      }
+    }
+
+    if (hold_initial_pose_until_command && !startup_lock_released)
+    {
+      // Preserve motor state while making the startup pose deterministic. The
+      // lock is released only after SO3Control has produced stable thrust.
+      QuadrotorSimulator::Quadrotor::State locked_state = quad.getState();
+      locked_state.x = position;
+      locked_state.v.setZero();
+      locked_state.R.setIdentity();
+      locked_state.omega.setZero();
+      quad.setState(locked_state);
+    }
 
     auto last = control;
     control   = getControl(quad, command);
@@ -284,6 +427,26 @@ main(int argc, char** argv)
     quad.step(dt);
 
     ros::Time tnow = ros::Time::now();
+
+    // Route changes are benchmark trial boundaries rather than flight. Hold
+    // the exact requested state briefly while traj_server switches from the
+    // preceding route to a fresh hover command; this prevents any old spline
+    // velocity or attitude from leaking into the next trial.
+    if (tnow < route_reset_hold_until)
+    {
+      const double hover_rpm = std::sqrt(
+          quad.getMass() * quad.getGravity() /
+          (4.0 * quad.getPropellerThrustCoefficient()));
+      QuadrotorSimulator::Quadrotor::State reset_state = quad.getState();
+      reset_state.x = position;
+      reset_state.v.setZero();
+      reset_state.R.setIdentity();
+      reset_state.omega.setZero();
+      reset_state.motor_rpm.setConstant(hover_rpm);
+      quad.setState(reset_state);
+      quad.setInput(hover_rpm, hover_rpm, hover_rpm, hover_rpm);
+      for (int i = 0; i < 4; ++i) control.rpm[i] = hover_rpm;
+    }
 
     if (tnow >= next_odom_pub_time)
     {

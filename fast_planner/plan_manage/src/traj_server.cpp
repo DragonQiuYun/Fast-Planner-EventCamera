@@ -24,12 +24,16 @@
 
 
 #include "bspline/non_uniform_bspline.h"
+#include "geometry_msgs/PoseStamped.h"
 #include "nav_msgs/Odometry.h"
 #include "plan_manage/Bspline.h"
 #include "quadrotor_msgs/PositionCommand.h"
 #include "std_msgs/Empty.h"
 #include "visualization_msgs/Marker.h"
 #include <ros/ros.h>
+
+#include <algorithm>
+#include <cmath>
 
 ros::Publisher cmd_vis_pub, pos_cmd_pub, traj_pub;
 
@@ -49,11 +53,201 @@ double traj_duration_;
 ros::Time start_time_;
 int traj_id_;
 
+// Virtual collision recovery shared by contact_based and proposed. When
+// enabled, this direct
+// position-command override has priority over the current mission B-spline.
+// It is deliberately implemented in traj_server so the old trajectory cannot
+// win a publisher race and continue carrying the vehicle toward the pane.
+bool contact_recovery_enabled_ = false;
+bool have_odom_ = false;
+bool recovery_override_ = false;
+bool recovery_moving_ = false;
+bool recovery_waiting_for_new_plan_ = false;
+bool active_touch_override_ = false;
+bool active_touch_moving_ = false;
+bool touch_waiting_for_new_plan_ = false;
+bool command_published_ = false;
+// Benchmark route changes reset the dynamics state without rebuilding the
+// map. This override holds the matching position command until the planner
+// supplies a B-spline generated after the reset was acknowledged.
+bool route_reset_override_ = false;
+bool route_reset_waiting_for_new_plan_ = false;
+double contact_recovery_speed_ = 0.12;
+double active_touch_speed_ = 0.20;
+double direct_motion_max_acc_ = 0.40;
+ros::Time recovery_start_time_;
+ros::Time recovery_done_time_;
+ros::Time touch_done_time_;
+ros::Time route_reset_done_time_;
+Eigen::Vector3d recovery_target_ = Eigen::Vector3d::Zero();
+Eigen::Vector3d route_reset_target_ = Eigen::Vector3d::Zero();
+
+struct QuinticMotion {
+  ros::Time start_time;
+  double duration = 0.0;
+  Eigen::Matrix<double, 6, 3> position_coeff =
+      Eigen::Matrix<double, 6, 3>::Zero();
+  Eigen::Matrix<double, 6, 1> yaw_coeff =
+      Eigen::Matrix<double, 6, 1>::Zero();
+  Eigen::Vector3d target = Eigen::Vector3d::Zero();
+  double target_yaw = 0.0;
+};
+
+QuinticMotion active_touch_motion_, recovery_brake_motion_, recovery_motion_;
+double recovery_total_duration_ = 0.0;
+
 // yaw control
 double last_yaw_;
 double time_forward_;
 
 vector<Eigen::Vector3d> traj_cmd_, traj_real_;
+
+void setQuinticCoefficients(
+    const Eigen::Vector3d& p0, const Eigen::Vector3d& v0,
+    const Eigen::Vector3d& a0, const Eigen::Vector3d& p1,
+    const double duration, Eigen::Matrix<double, 6, 3>& coeff) {
+  const double t2 = duration * duration;
+  const double t3 = t2 * duration;
+  const double t4 = t3 * duration;
+  const double t5 = t4 * duration;
+  const Eigen::Vector3d delta = p1 - p0;
+  coeff.row(0) = p0.transpose();
+  coeff.row(1) = v0.transpose();
+  coeff.row(2) = (0.5 * a0).transpose();
+  coeff.row(3) =
+      ((20.0 * delta - 12.0 * duration * v0 - 3.0 * t2 * a0) /
+       (2.0 * t3)).transpose();
+  coeff.row(4) =
+      ((-30.0 * delta + 16.0 * duration * v0 + 3.0 * t2 * a0) /
+       (2.0 * t4)).transpose();
+  coeff.row(5) =
+      ((12.0 * delta - 6.0 * duration * v0 - t2 * a0) /
+       (2.0 * t5)).transpose();
+}
+
+void evaluateQuintic(const Eigen::Matrix<double, 6, 3>& coeff,
+                     const double time, Eigen::Vector3d& position,
+                     Eigen::Vector3d& velocity,
+                     Eigen::Vector3d& acceleration) {
+  const double t2 = time * time;
+  const double t3 = t2 * time;
+  const double t4 = t3 * time;
+  const double t5 = t4 * time;
+  position = (coeff.row(0) + time * coeff.row(1) + t2 * coeff.row(2) +
+              t3 * coeff.row(3) + t4 * coeff.row(4) +
+              t5 * coeff.row(5)).transpose();
+  velocity = (coeff.row(1) + 2.0 * time * coeff.row(2) +
+              3.0 * t2 * coeff.row(3) + 4.0 * t3 * coeff.row(4) +
+              5.0 * t4 * coeff.row(5)).transpose();
+  acceleration = (2.0 * coeff.row(2) + 6.0 * time * coeff.row(3) +
+                  12.0 * t2 * coeff.row(4) +
+                  20.0 * t3 * coeff.row(5)).transpose();
+}
+
+void currentCommandState(Eigen::Vector3d& position, Eigen::Vector3d& velocity,
+                         Eigen::Vector3d& acceleration, double& yaw,
+                         double& yaw_rate) {
+  if (command_published_) {
+    position << cmd.position.x, cmd.position.y, cmd.position.z;
+    velocity << cmd.velocity.x, cmd.velocity.y, cmd.velocity.z;
+    acceleration << cmd.acceleration.x, cmd.acceleration.y,
+        cmd.acceleration.z;
+    yaw = cmd.yaw;
+    yaw_rate = cmd.yaw_dot;
+    return;
+  }
+  position << odom.pose.pose.position.x, odom.pose.pose.position.y,
+      odom.pose.pose.position.z;
+  velocity << odom.twist.twist.linear.x, odom.twist.twist.linear.y,
+      odom.twist.twist.linear.z;
+  acceleration.setZero();
+  yaw = last_yaw_;
+  yaw_rate = 0.0;
+}
+
+double unwrapYaw(const double reference, const double angle) {
+  return reference + atan2(sin(angle - reference), cos(angle - reference));
+}
+
+void initializeQuinticMotion(
+    QuinticMotion& motion, const Eigen::Vector3d& p0,
+    const Eigen::Vector3d& v0, const Eigen::Vector3d& a0,
+    const Eigen::Vector3d& target, const double yaw0,
+    const double yaw_rate0, const double requested_yaw,
+    const double duration) {
+  setQuinticCoefficients(p0, v0, a0, target, duration,
+                         motion.position_coeff);
+  const double yaw1 = unwrapYaw(yaw0, requested_yaw);
+  Eigen::Matrix<double, 6, 3> yaw_as_vector;
+  setQuinticCoefficients(Eigen::Vector3d(yaw0, 0.0, 0.0),
+                         Eigen::Vector3d(yaw_rate0, 0.0, 0.0),
+                         Eigen::Vector3d::Zero(),
+                         Eigen::Vector3d(yaw1, 0.0, 0.0), duration,
+                         yaw_as_vector);
+  motion.yaw_coeff = yaw_as_vector.col(0);
+  motion.start_time = ros::Time::now();
+  motion.duration = duration;
+  motion.target = target;
+  motion.target_yaw = yaw1;
+}
+
+void buildQuinticMotion(QuinticMotion& motion,
+                        const Eigen::Vector3d& requested_target,
+                        const double requested_yaw, const double max_speed,
+                        const double max_acc, const char* label) {
+  Eigen::Vector3d p0, v0, a0;
+  double yaw0, yaw_rate0;
+  currentCommandState(p0, v0, a0, yaw0, yaw_rate0);
+
+  const double speed_limit = std::max(max_speed, 1.05 * v0.norm());
+  const double acc_limit = std::max(max_acc, 1.05 * a0.norm());
+  double duration = std::max(
+      0.8, 1.875 * (requested_target - p0).norm() /
+               std::max(0.02, speed_limit));
+
+  for (int iteration = 0; iteration < 8; ++iteration) {
+    setQuinticCoefficients(p0, v0, a0, requested_target, duration,
+                           motion.position_coeff);
+    double peak_speed = 0.0;
+    double peak_acc = 0.0;
+    for (int sample = 0; sample <= 100; ++sample) {
+      Eigen::Vector3d p, v, a;
+      evaluateQuintic(motion.position_coeff,
+                      duration * static_cast<double>(sample) / 100.0,
+                      p, v, a);
+      peak_speed = std::max(peak_speed, v.norm());
+      peak_acc = std::max(peak_acc, a.norm());
+    }
+    const double scale = std::max(
+        peak_speed / std::max(0.02, speed_limit),
+        sqrt(peak_acc / std::max(0.02, acc_limit)));
+    if (!std::isfinite(scale) || scale <= 1.001) break;
+    duration *= std::min(3.0, 1.03 * scale);
+  }
+
+  initializeQuinticMotion(motion, p0, v0, a0, requested_target,
+                          yaw0, yaw_rate0, requested_yaw, duration);
+  ROS_INFO("[%s] C2 handoff p=(%.3f, %.3f, %.3f), "
+           "v=(%.3f, %.3f, %.3f), a=(%.3f, %.3f, %.3f), duration %.2f s",
+           label, p0.x(), p0.y(), p0.z(), v0.x(), v0.y(), v0.z(),
+           a0.x(), a0.y(), a0.z(), duration);
+}
+
+void evaluateYaw(const QuinticMotion& motion, const double time,
+                 double& yaw, double& yaw_rate) {
+  const double t = std::max(0.0, std::min(time, motion.duration));
+  const double t2 = t * t;
+  const double t3 = t2 * t;
+  const double t4 = t3 * t;
+  const double t5 = t4 * t;
+  yaw = motion.yaw_coeff(0) + t * motion.yaw_coeff(1) +
+        t2 * motion.yaw_coeff(2) + t3 * motion.yaw_coeff(3) +
+        t4 * motion.yaw_coeff(4) + t5 * motion.yaw_coeff(5);
+  yaw_rate = motion.yaw_coeff(1) + 2.0 * t * motion.yaw_coeff(2) +
+             3.0 * t2 * motion.yaw_coeff(3) +
+             4.0 * t3 * motion.yaw_coeff(4) +
+             5.0 * t4 * motion.yaw_coeff(5);
+}
 
 void displayTrajWithColor(vector<Eigen::Vector3d> path, double resolution, Eigen::Vector4d color,
                           int id) {
@@ -125,7 +319,13 @@ void drawCmd(const Eigen::Vector3d& pos, const Eigen::Vector3d& vec, const int& 
   cmd_vis_pub.publish(mk_state);
 }
 
-void bsplineCallback(plan_manage::BsplineConstPtr msg) {
+bool loadBspline(const plan_manage::BsplineConstPtr& msg) {
+  if (msg->pos_pts.size() < 4 || msg->knots.empty() ||
+      msg->yaw_pts.size() < 4 || msg->yaw_dt <= 0.0) {
+    ROS_ERROR("[Traj server] reject malformed B-spline");
+    return false;
+  }
+
   // parse pos traj
 
   Eigen::MatrixXd pos_pts(msg->pos_pts.size(), 3);
@@ -166,6 +366,227 @@ void bsplineCallback(plan_manage::BsplineConstPtr msg) {
   traj_duration_ = traj_[0].getTimeSum();
 
   receive_traj_ = true;
+  return true;
+}
+
+void bsplineCallback(plan_manage::BsplineConstPtr msg) {
+  if (route_reset_override_) {
+    if (!route_reset_waiting_for_new_plan_) {
+      ROS_WARN_THROTTLE(
+          1.0, "[routes] ignoring mission B-spline while pose reset is active");
+      return;
+    }
+    if (msg->start_time < route_reset_done_time_) {
+      ROS_WARN_THROTTLE(
+          1.0, "[routes] ignoring stale B-spline from the preceding route");
+      return;
+    }
+    if (!loadBspline(msg)) return;
+    route_reset_override_ = false;
+    route_reset_waiting_for_new_plan_ = false;
+    touch_waiting_for_new_plan_ = false;
+    ROS_INFO("[routes] fresh route B-spline received; reset hold released");
+    return;
+  }
+
+  // During an active touch, only its direct C2 command may control the
+  // vehicle.  Once the action is complete, accept only a newly generated
+  // mission spline and keep holding the touch endpoint until it arrives.
+  if (active_touch_override_) {
+    if (touch_waiting_for_new_plan_) {
+      if (msg->start_time < touch_done_time_) {
+        ROS_WARN_THROTTLE(
+            1.0, "[active touch] ignoring stale pre-touch mission B-spline");
+        return;
+      }
+      if (!loadBspline(msg)) return;
+      active_touch_override_ = false;
+      active_touch_moving_ = false;
+      touch_waiting_for_new_plan_ = false;
+      ROS_INFO("[active touch] fresh mission trajectory accepted; endpoint hold released");
+      return;
+    }
+    ROS_WARN_THROTTLE(1.0,
+                      "[active touch] ignoring mission B-spline during action");
+    return;
+  }
+  if (!loadBspline(msg)) return;
+  touch_waiting_for_new_plan_ = false;
+
+  // After normal-direction recovery, retain the safe-point override until a
+  // genuinely new map-aware mission trajectory arrives.  This prevents the
+  // previously truncated glass-crossing spline from becoming active again in
+  // the interval between recovery completion and replanning.
+  if (contact_recovery_enabled_ && recovery_waiting_for_new_plan_ &&
+      msg->start_time >= recovery_done_time_) {
+    recovery_override_ = false;
+    recovery_waiting_for_new_plan_ = false;
+    ROS_INFO("[collision recovery] new planned trajectory received; direct override released");
+  }
+}
+
+void activeTouchTargetCallback(
+    const geometry_msgs::PoseStampedConstPtr& msg) {
+  if (!contact_recovery_enabled_ || recovery_override_ ||
+      route_reset_override_) return;
+  if (!have_odom_) return;
+  const Eigen::Vector3d target(msg->pose.position.x, msg->pose.position.y,
+                               msg->pose.position.z);
+  if (!target.allFinite()) {
+    ROS_ERROR("[active touch] reject non-finite target");
+    return;
+  }
+  const geometry_msgs::Quaternion& q = msg->pose.orientation;
+  const double target_yaw = atan2(
+      2.0 * (q.w * q.z + q.x * q.y),
+      1.0 - 2.0 * (q.y * q.y + q.z * q.z));
+  buildQuinticMotion(active_touch_motion_, target, target_yaw,
+                     active_touch_speed_, direct_motion_max_acc_,
+                     "active touch");
+  active_touch_override_ = true;
+  active_touch_moving_ = true;
+  touch_waiting_for_new_plan_ = false;
+  ROS_INFO("[active touch] target accepted; mission splines locked");
+}
+
+void activeTouchDoneCallback(const std_msgs::EmptyConstPtr&) {
+  if (!contact_recovery_enabled_ || !active_touch_override_) return;
+  // Keep the override alive and let its polynomial finish naturally while a
+  // new mission plan is generated.  Releasing it here would expose the
+  // interrupted pre-touch spline; snapping it to the endpoint would break C2.
+  touch_waiting_for_new_plan_ = true;
+  touch_done_time_ = ros::Time::now();
+  ROS_INFO("[active touch] action finished; waiting for a new odometry-based mission plan");
+}
+
+void recoveryTargetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
+  if (!contact_recovery_enabled_ || route_reset_override_) return;
+  if (!have_odom_) {
+    ROS_ERROR_THROTTLE(1.0,
+                       "[collision recovery] no odometry; reject retreat target");
+    return;
+  }
+
+  Eigen::Vector3d command_position, command_velocity, command_acceleration;
+  double command_yaw, command_yaw_rate;
+  currentCommandState(command_position, command_velocity,
+                      command_acceleration, command_yaw, command_yaw_rate);
+  recovery_target_ << msg->pose.position.x, msg->pose.position.y,
+      command_position.z();
+
+  // Do not use one long minimum-jerk curve to both cancel an inward velocity
+  // and travel to the retreat target.  Its long duration can carry the vehicle
+  // farther into the pane before reversing. First execute a short C2 braking
+  // segment, then a zero-state monotonic normal retreat.
+  double brake_duration = std::max(
+      0.35, std::min(1.20,
+          1.6 * command_velocity.norm() /
+              std::max(0.05, direct_motion_max_acc_)));
+  Eigen::Vector3d brake_target;
+  for (int iteration = 0; iteration < 6; ++iteration) {
+    brake_target = command_position +
+        0.5 * brake_duration * command_velocity +
+        (brake_duration * brake_duration / 12.0) * command_acceleration;
+    initializeQuinticMotion(
+        recovery_brake_motion_, command_position, command_velocity,
+        command_acceleration, brake_target, command_yaw, command_yaw_rate,
+        command_yaw + 0.5 * brake_duration * command_yaw_rate,
+        brake_duration);
+
+    double peak_acc = 0.0;
+    for (int sample = 0; sample <= 100; ++sample) {
+      Eigen::Vector3d p, v, a;
+      evaluateQuintic(
+          recovery_brake_motion_.position_coeff,
+          brake_duration * static_cast<double>(sample) / 100.0,
+          p, v, a);
+      peak_acc = std::max(peak_acc, a.norm());
+    }
+    const double scale =
+        sqrt(peak_acc / std::max(0.05, direct_motion_max_acc_));
+    if (!std::isfinite(scale) || scale <= 1.001) break;
+    brake_duration *= std::min(1.5, 1.03 * scale);
+  }
+  brake_target = command_position +
+      0.5 * brake_duration * command_velocity +
+      (brake_duration * brake_duration / 12.0) * command_acceleration;
+  initializeQuinticMotion(
+      recovery_brake_motion_, command_position, command_velocity,
+      command_acceleration, brake_target, command_yaw, command_yaw_rate,
+      command_yaw + 0.5 * brake_duration * command_yaw_rate,
+      brake_duration);
+
+  const double retreat_distance = (recovery_target_ - brake_target).norm();
+  const double retreat_duration = std::max(
+      0.8, 1.875 * retreat_distance /
+               std::max(0.02, contact_recovery_speed_));
+  initializeQuinticMotion(
+      recovery_motion_, brake_target, Eigen::Vector3d::Zero(),
+      Eigen::Vector3d::Zero(), recovery_target_,
+      recovery_brake_motion_.target_yaw, 0.0, command_yaw,
+      retreat_duration);
+  recovery_start_time_ = ros::Time::now();
+  recovery_total_duration_ = brake_duration + retreat_duration;
+
+  Eigen::Vector3d outward = recovery_target_ - command_position;
+  outward.z() = 0.0;
+  if (outward.norm() > 1e-6) outward.normalize();
+  const double inward_brake_displacement = std::min(
+      0.0, (brake_target - command_position).dot(outward));
+  // A true-glass detection interrupts the active touch immediately.  Recovery
+  // now has exclusive command priority until a post-retreat plan is received.
+  active_touch_override_ = false;
+  active_touch_moving_ = false;
+  touch_waiting_for_new_plan_ = false;
+  recovery_override_ = true;
+  recovery_moving_ = true;
+  recovery_waiting_for_new_plan_ = false;
+  ROS_WARN("[collision recovery] C2 brake %.2f s (inward %.3f m), then "
+           "monotonic retreat %.3f m at <= %.2f m/s",
+           brake_duration, -inward_brake_displacement, retreat_distance,
+           contact_recovery_speed_);
+}
+
+void recoveryDoneCallback(const std_msgs::EmptyConstPtr&) {
+  if (!contact_recovery_enabled_ || !recovery_override_) return;
+  // As above, do not truncate the direct polynomial.  It is already close to
+  // rest here and will hold its endpoint if the planner needs more time.
+  recovery_waiting_for_new_plan_ = true;
+  recovery_done_time_ = ros::Time::now();
+  ROS_INFO("[collision recovery] safe separation confirmed; hold retreat point until new A* trajectory");
+}
+
+void routeResetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
+  route_reset_target_ << msg->pose.position.x, msg->pose.position.y,
+      msg->pose.position.z;
+  if (!route_reset_target_.allFinite() || route_reset_target_.z() <= 0.0) {
+    ROS_ERROR("[routes] reject invalid route reset target");
+    return;
+  }
+
+  // A route boundary supersedes every previous movement mode. In particular,
+  // a late recovery/touch callback from the preceding route must not move the
+  // vehicle after the simulator has reset its state.
+  receive_traj_ = false;
+  recovery_override_ = false;
+  recovery_moving_ = false;
+  recovery_waiting_for_new_plan_ = false;
+  active_touch_override_ = false;
+  active_touch_moving_ = false;
+  touch_waiting_for_new_plan_ = false;
+  route_reset_override_ = true;
+  route_reset_waiting_for_new_plan_ = false;
+  traj_cmd_.clear();
+  ROS_WARN("[routes] holding reset pose (%.2f, %.2f, %.2f)",
+           route_reset_target_.x(), route_reset_target_.y(),
+           route_reset_target_.z());
+}
+
+void routeResetDoneCallback(const std_msgs::EmptyConstPtr&) {
+  if (!route_reset_override_) return;
+  route_reset_waiting_for_new_plan_ = true;
+  route_reset_done_time_ = ros::Time::now();
+  ROS_INFO("[routes] reset acknowledged; waiting for a fresh route B-spline");
 }
 
 void replanCallback(std_msgs::Empty msg) {
@@ -185,6 +606,7 @@ void odomCallbck(const nav_msgs::Odometry& msg) {
   if (msg.child_frame_id == "X" || msg.child_frame_id == "O") return;
 
   odom = msg;
+  have_odom_ = true;
 
   traj_real_.push_back(
       Eigen::Vector3d(odom.pose.pose.position.x, odom.pose.pose.position.y, odom.pose.pose.position.z));
@@ -202,7 +624,8 @@ void visCallback(const ros::TimerEvent& e) {
 
 void cmdCallback(const ros::TimerEvent& e) {
   /* no publishing before receive traj_ */
-  if (!receive_traj_) return;
+  if (!receive_traj_ && !recovery_override_ && !active_touch_override_ &&
+      !route_reset_override_) return;
 
   ros::Time time_now = ros::Time::now();
   double t_cur = (time_now - start_time_).toSec();
@@ -210,7 +633,47 @@ void cmdCallback(const ros::TimerEvent& e) {
   Eigen::Vector3d pos, vel, acc, pos_f;
   double yaw, yawdot;
 
-  if (t_cur < traj_duration_ && t_cur >= 0.0) {
+  if (route_reset_override_) {
+    pos = route_reset_target_;
+    vel.setZero();
+    acc.setZero();
+    pos_f = pos;
+    yaw = last_yaw_;
+    yawdot = 0.0;
+  } else if (recovery_override_) {
+    const double elapsed = (time_now - recovery_start_time_).toSec();
+    if (recovery_moving_ && elapsed < recovery_brake_motion_.duration) {
+      const double sample_time =
+          std::max(0.0, std::min(elapsed,
+                                 recovery_brake_motion_.duration));
+      evaluateQuintic(recovery_brake_motion_.position_coeff, sample_time,
+                      pos, vel, acc);
+      evaluateYaw(recovery_brake_motion_, sample_time, yaw, yawdot);
+    } else {
+      const double retreat_elapsed =
+          elapsed - recovery_brake_motion_.duration;
+      const double sample_time = recovery_moving_
+          ? std::max(0.0, std::min(retreat_elapsed,
+                                   recovery_motion_.duration))
+          : recovery_motion_.duration;
+      evaluateQuintic(recovery_motion_.position_coeff, sample_time,
+                      pos, vel, acc);
+      evaluateYaw(recovery_motion_, sample_time, yaw, yawdot);
+    }
+    pos_f = recovery_motion_.target;
+    if (elapsed >= recovery_total_duration_) recovery_moving_ = false;
+  } else if (active_touch_override_) {
+    const double elapsed =
+        (time_now - active_touch_motion_.start_time).toSec();
+    const double sample_time = active_touch_moving_
+        ? std::max(0.0, std::min(elapsed, active_touch_motion_.duration))
+        : active_touch_motion_.duration;
+    evaluateQuintic(active_touch_motion_.position_coeff, sample_time,
+                    pos, vel, acc);
+    evaluateYaw(active_touch_motion_, sample_time, yaw, yawdot);
+    pos_f = active_touch_motion_.target;
+    if (elapsed >= active_touch_motion_.duration) active_touch_moving_ = false;
+  } else if (t_cur < traj_duration_ && t_cur >= 0.0) {
     pos = traj_[0].evaluateDeBoorT(t_cur);
     vel = traj_[1].evaluateDeBoorT(t_cur);
     acc = traj_[2].evaluateDeBoorT(t_cur);
@@ -231,7 +694,10 @@ void cmdCallback(const ros::TimerEvent& e) {
     pos_f = pos;
 
   } else {
-    cout << "[Traj server]: invalid time." << endl;
+    // A future-dated B-spline can briefly produce t_cur < 0.  Do not publish
+    // an uninitialized command during that interval.
+    ROS_WARN_THROTTLE(1.0, "[Traj server]: waiting for trajectory start time");
+    return;
   }
 
   cmd.header.stamp = time_now;
@@ -265,6 +731,7 @@ void cmdCallback(const ros::TimerEvent& e) {
   last_yaw_ = cmd.yaw;
 
   pos_cmd_pub.publish(cmd);
+  command_published_ = true;
 
   // draw cmd
 
@@ -288,6 +755,33 @@ int main(int argc, char** argv) {
   ros::Subscriber replan_sub = node.subscribe("planning/replan", 10, replanCallback);
   ros::Subscriber new_sub = node.subscribe("planning/new", 10, newCallback);
   ros::Subscriber odom_sub = node.subscribe("/odom_world", 50, odomCallbck);
+  ros::Subscriber route_reset_sub = node.subscribe(
+      "/route/reset_pose", 1, routeResetCallback);
+  ros::Subscriber route_reset_done_sub = node.subscribe(
+      "/route/reset_done", 1, routeResetDoneCallback);
+
+  nh.param("contact_recovery/enabled", contact_recovery_enabled_, false);
+  nh.param("contact_recovery/speed", contact_recovery_speed_, 0.12);
+  nh.param("active_touch/speed", active_touch_speed_, 0.20);
+  nh.param("direct_motion/max_acc", direct_motion_max_acc_, 0.40);
+  contact_recovery_speed_ = std::max(0.02, contact_recovery_speed_);
+  active_touch_speed_ = std::max(0.02, active_touch_speed_);
+  direct_motion_max_acc_ = std::max(0.05, direct_motion_max_acc_);
+  ros::Subscriber recovery_target_sub;
+  ros::Subscriber recovery_done_sub;
+  ros::Subscriber active_touch_target_sub;
+  ros::Subscriber active_touch_done_sub;
+  if (contact_recovery_enabled_) {
+    recovery_target_sub = node.subscribe(
+        "/collision_recovery/retreat_target", 1, recoveryTargetCallback);
+    recovery_done_sub = node.subscribe(
+        "/collision_recovery/retreat_done", 1, recoveryDoneCallback);
+    active_touch_target_sub = node.subscribe(
+        "/active_touch/target", 1, activeTouchTargetCallback);
+    active_touch_done_sub = node.subscribe(
+        "/active_touch/done", 1, activeTouchDoneCallback);
+    ROS_WARN("[collision recovery] traj_server direct override enabled");
+  }
 
   cmd_vis_pub = node.advertise<visualization_msgs::Marker>("planning/position_cmd_vis", 10);
   pos_cmd_pub = node.advertise<quadrotor_msgs::PositionCommand>("/position_cmd", 50);

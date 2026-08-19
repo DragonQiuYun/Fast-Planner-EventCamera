@@ -1,0 +1,29 @@
+<launch>
+  <arg name="map_seed" default="7"/>
+  <arg name="route_id" default="0"/>
+  <!-- Passive execution stays slow so geometric detection, braking and
+       normal-direction recovery remain repeatable. -->
+  <arg name="max_vel" default="0.30"/>
+  <arg name="max_acc" default="0.35"/>
+  <arg name="max_contact_attempts" default="3"/>
+  <arg name="drone_collision_box_size" default="1.00"/>
+  <arg name="passive_retreat_distance" default="1.20"/>
+  <arg name="trajectory_fit_clearance" default="0.10"/>
+  <include file="$(find plan_manage)/launch/navigation_benchmark.launch">
+    <arg name="method" value="contact_based"/>
+    <arg name="map_seed" value="$(arg map_seed)"/>
+    <arg name="route_id" value="$(arg route_id)"/>
+    <arg name="max_vel" value="$(arg max_vel)"/>
+    <arg name="max_acc" value="$(arg max_acc)"/>
+    <arg name="max_contact_attempts" value="$(arg max_contact_attempts)"/>
+    <arg name="drone_collision_box_size" value="$(arg drone_collision_box_size)"/>
+    <!-- Only this method lets traj_server override the mission spline with a
+         straight, low-speed pane-normal recovery command. -->
+    <arg name="contact_recovery_enabled" value="true"/>
+    <arg name="contact_recovery_speed" value="0.12"/>
+    <arg name="passive_retreat_distance"
+         value="$(arg passive_retreat_distance)"/>
+    <arg name="trajectory_fit_clearance"
+         value="$(arg trajectory_fit_clearance)"/>
+  </include>
+</launch>

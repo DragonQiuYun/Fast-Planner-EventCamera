@@ -126,6 +126,7 @@ class KinodynamicAstar {
   double max_tau_, init_max_tau_;
   double max_vel_, max_acc_;
   double w_time_, horizon_, lambda_heu_;
+  double trajectory_fit_clearance_;
   int allocate_num_, check_num_;
   double tie_breaker_;
   bool optimistic_;
@@ -139,6 +140,7 @@ class KinodynamicAstar {
   Eigen::Vector3i posToIndex(Eigen::Vector3d pt);
   int timeToIndex(double time);
   void retrievePath(PathNodePtr end_node);
+  bool isTrajectoryPointSafe(const Eigen::Vector3d& pos) const;
 
   /* shot trajectory */
   vector<double> cubic(double a, double b, double c, double d);
