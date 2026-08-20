@@ -12,6 +12,10 @@
   <arg name="contact_recovery_enabled" default="false"/>
   <arg name="contact_recovery_speed" default="0.12"/>
   <arg name="passive_retreat_distance" default="0.75"/>
+  <arg name="inline_touch_enabled" default="false"/>
+  <arg name="inline_touch_slowdown_distance" default="1.50"/>
+  <arg name="inline_touch_slow_scale" default="0.25"/>
+  <arg name="inline_touch_transition_duration" default="1.60"/>
   <!-- Reserve room for the cubic B-spline to round a safe kinodynamic path
        corner. This does not change the displayed map or vehicle model. -->
   <arg name="trajectory_fit_clearance" default="0.10"/>
@@ -55,6 +59,11 @@
          value="$(arg contact_recovery_speed)"/>
     <arg name="active_touch_speed" value="$(arg touch_speed)"/>
     <arg name="direct_motion_max_acc" value="0.40"/>
+    <arg name="inline_touch_enabled" value="$(arg inline_touch_enabled)"/>
+    <arg name="inline_touch_slow_scale"
+         value="$(arg inline_touch_slow_scale)"/>
+    <arg name="inline_touch_transition_duration"
+         value="$(arg inline_touch_transition_duration)"/>
     <!-- Benchmark modes manage glass occupancy dynamically. -->
     <arg name="glass_detectable" value="false"/>
   </include>
@@ -95,8 +104,10 @@
     <param name="touch_ready_distance" value="1.0"/>
     <param name="touch_end_distance" value="1.0"/>
     <param name="touch_speed" value="$(arg touch_speed)"/>
-    <!-- Proposed action handoff: stop the interrupted mission spline and
-         require a measured near-hover state before ready/touch execution. -->
+    <param name="inline_touch_slowdown_distance"
+           value="$(arg inline_touch_slowdown_distance)"/>
+    <!-- Legacy direct-touch tolerances are retained for compatibility; the
+         proposed launch now stays on the mission spline and time-scales it. -->
     <param name="touch_handoff_speed" value="0.05"/>
     <param name="touch_handoff_stable_time" value="0.35"/>
     <param name="touch_ready_tolerance" value="0.06"/>

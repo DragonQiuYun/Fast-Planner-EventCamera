@@ -66,6 +66,8 @@ class Fig7GoalRunner {
     nh_.param("touch_ready_distance", touch_ready_distance_, 1.0);
     nh_.param("touch_end_distance", touch_end_distance_, 1.0);
     nh_.param("touch_speed", touch_speed_, 0.2);
+    nh_.param("inline_touch_slowdown_distance",
+              inline_touch_slowdown_distance_, 1.5);
     nh_.param("touch_handoff_speed", touch_handoff_speed_, 0.08);
     nh_.param("touch_handoff_stable_time", touch_handoff_stable_time_, 0.35);
     nh_.param("touch_ready_tolerance", touch_ready_tolerance_, 0.12);
@@ -150,6 +152,8 @@ class Fig7GoalRunner {
         "/active_touch/target", 1);
     touch_done_pub_ =
         nh_.advertise<std_msgs::Empty>("/active_touch/done", 1);
+    inline_touch_slowdown_pub_ =
+        nh_.advertise<std_msgs::Bool>("/active_touch/slowdown", 1, true);
     route_reset_pub_ = nh_.advertise<geometry_msgs::PoseStamped>(
         "/route/reset_pose", 1, true);
     route_reset_done_pub_ = nh_.advertise<std_msgs::Empty>(
@@ -452,6 +456,10 @@ class Fig7GoalRunner {
       state_enter_time_ = ros::Time::now();
       ROS_WARN("[Fig7 proposed] candidate %d confirmed: stop and retreat",
                candidate_id);
+    } else if (!is_real_glass && inline_touch_active_) {
+      ROS_INFO("[proposed] candidate %d invalidated after crossing; "
+               "resume the mission from the measured state", candidate_id);
+      resumeMission();
     } else if (!is_real_glass) {
       ROS_INFO("[Fig7 proposed] candidate %d invalidated: continue to touch end",
                candidate_id);
@@ -502,32 +510,48 @@ class Fig7GoalRunner {
         ? std::max(lowest_touch_z,
                    std::min(highest_touch_z, current_.z))
         : candidate.center.z();
-    active_ready_ = {candidate.center.x() + touch_ready_distance_ * normal.x(),
-                     candidate.center.y() + touch_ready_distance_ * normal.y(), touch_z};
+    // This point is visualization-only in the inline implementation; it marks
+    // where time scaling begins and is never submitted as a planning target.
+    active_ready_ = {
+        candidate.center.x() + inline_touch_slowdown_distance_ * normal.x(),
+        candidate.center.y() + inline_touch_slowdown_distance_ * normal.y(),
+        touch_z};
     active_end_ = {candidate.center.x() - touch_end_distance_ * normal.x(),
                    candidate.center.y() - touch_end_distance_ * normal.y(), touch_z};
     active_touch_yaw_ = atan2(-normal.y(), -normal.x());
     active_candidate_id_ = candidate_id;
     active_result_received_ = false;
     active_result_is_glass_ = false;
+    inline_touch_active_ = true;
+    inline_touch_slowdown_requested_ = false;
+    inline_touch_plane_center_ = candidate.center;
+    inline_touch_normal_ = normal;
 
     std_msgs::Int32 selected;
     selected.data = candidate_id;
     active_candidate_pub_.publish(selected);
 
-    // Do not ask Fast-Planner to reverse directly from the old mission
-    // spline toward the ready pose. That spline still carries the velocity
-    // used to cross the candidate and produced a large loop at the state
-    // boundary. Freeze planning and truncate execution first; after measured
-    // odometry has settled, GO_TO_READY is generated as a fresh trajectory.
+    // Freeze mission replanning, but deliberately do not truncate or replace
+    // the B-spline that caused this detection.  The vehicle follows that exact
+    // spatial curve through the candidate.  traj_server only changes the rate
+    // at which the curve is traversed once the vehicle is close to the pane.
     publishPlanningPause(true);
-    std_msgs::Empty stop;
-    replan_pub_.publish(stop);
-    state_ = SETTLE_FOR_READY;
+    publishInlineTouchSlowdown(false);
+    state_ = EXECUTE_TOUCH;
     state_enter_time_ = ros::Time::now();
     reached_since_ = ros::Time(0);
-    ROS_INFO("[proposed] trajectory intersects candidate %d; braking before "
-             "the ready-pose plan", candidate_id);
+    active_touch_timeout_ = 45.0;
+    ROS_INFO("[proposed] mission trajectory intersects candidate %d; keep the "
+             "same B-spline and start slowing %.2f m before the pane",
+             candidate_id, inline_touch_slowdown_distance_);
+  }
+
+  void publishInlineTouchSlowdown(const bool enabled) {
+    if (method_ != "proposed") return;
+    std_msgs::Bool message;
+    message.data = enabled;
+    inline_touch_slowdown_pub_.publish(message);
+    inline_touch_slowdown_requested_ = enabled;
   }
 
   void publishTouchTrajectory() {
@@ -606,6 +630,8 @@ class Fig7GoalRunner {
     // would briefly snap an unfinished touch to its endpoint before the
     // recovery callback arrives on the other ROS connection.
     // This is an execution recovery action, not an injected navigation target.
+    if (inline_touch_active_) publishInlineTouchSlowdown(false);
+    inline_touch_active_ = false;
     publishPlanningPause(true);
     std_msgs::Empty stop;
     replan_pub_.publish(stop);
@@ -635,6 +661,7 @@ class Fig7GoalRunner {
     std_msgs::Empty done;
     passive_retreat_done_pub_.publish(done);
     clearActiveCandidate();
+    inline_touch_active_ = false;
     state_ = FOLLOW_MISSION;
     state_enter_time_ = ros::Time::now();
     reached_since_ = ros::Time(0);
@@ -673,7 +700,10 @@ class Fig7GoalRunner {
   }
 
   void resumeMission() {
-    if (method_ == "proposed") {
+    const bool was_inline_touch = inline_touch_active_;
+    if (was_inline_touch) publishInlineTouchSlowdown(false);
+    inline_touch_active_ = false;
+    if (method_ == "proposed" && !was_inline_touch) {
       std_msgs::Empty touch_done;
       touch_done_pub_.publish(touch_done);
     }
@@ -829,6 +859,8 @@ class Fig7GoalRunner {
     route_reset_sent_ = false;
     route_reset_applied_ = false;
     route_map_ready_ = false;
+    if (inline_touch_active_) publishInlineTouchSlowdown(false);
+    inline_touch_active_ = false;
     clearActiveCandidate();
     publishPlanningPause(true);
     std_msgs::Empty stop;
@@ -883,6 +915,8 @@ class Fig7GoalRunner {
   }
 
   void finishBenchmark() {
+    if (inline_touch_active_) publishInlineTouchSlowdown(false);
+    inline_touch_active_ = false;
     state_ = COMPLETE;
     // Explicitly hold the terminal position after the benchmark.  This keeps
     // completion independent of the last B-spline/controller timeout and
@@ -1008,6 +1042,22 @@ class Fig7GoalRunner {
                                    touch_handoff_speed_, 0.35)) {
       publishTouchTrajectory();
       reached_since_ = ros::Time(0);
+    } else if (state_ == EXECUTE_TOUCH && inline_touch_active_) {
+      const double pane_separation =
+          (toEigen(current_) - inline_touch_plane_center_)
+              .dot(inline_touch_normal_);
+      if (!inline_touch_slowdown_requested_ &&
+          pane_separation <= inline_touch_slowdown_distance_) {
+        publishInlineTouchSlowdown(true);
+        ROS_INFO("[proposed] candidate %d is %.2f m ahead; smoothly reduce "
+                 "speed on the current mission trajectory",
+                 active_candidate_id_, std::max(0.0, pane_separation));
+      }
+      if ((ros::Time::now() - state_enter_time_).toSec() >
+          active_touch_timeout_) {
+        ROS_ERROR("[proposed] inline touch timed out; resume mission planning");
+        resumeMission();
+      }
     } else if (state_ == EXECUTE_TOUCH) {
       if (active_result_received_ && !active_result_is_glass_ &&
           reachedForWithSpeed(active_end_, touch_ready_tolerance_,
@@ -1078,7 +1128,8 @@ class Fig7GoalRunner {
       case FOLLOW_MISSION: return "mission";
       case SETTLE_FOR_READY: return "touch braking";
       case GO_TO_READY: return "ready";
-      case EXECUTE_TOUCH: return "touch";
+      case EXECUTE_TOUCH:
+        return inline_touch_active_ ? "inline touch" : "touch";
       case STOP_AFTER_CONTACT: return "contact";
       case RETURN_TO_READY: return "retreat";
       case PASSIVE_RETREAT: return "passive retreat";
@@ -1234,7 +1285,7 @@ class Fig7GoalRunner {
 
   ros::NodeHandle nh_;
   ros::Publisher goal_pub_, planner_goal_pub_, bootstrap_cmd_pub_, touch_target_pub_;
-  ros::Publisher touch_done_pub_;
+  ros::Publisher touch_done_pub_, inline_touch_slowdown_pub_;
   ros::Publisher route_reset_pub_, route_reset_done_pub_;
   ros::Publisher active_candidate_pub_, geometric_collision_request_pub_;
   ros::Publisher passive_retreat_target_pub_, passive_retreat_done_pub_;
@@ -1265,6 +1316,8 @@ class Fig7GoalRunner {
   Target passive_retreat_target_{0.0, 0.0, 1.0};
   Eigen::Vector3d passive_retreat_plane_center_ = Eigen::Vector3d::Zero();
   Eigen::Vector3d passive_retreat_normal_ = Eigen::Vector3d::UnitX();
+  Eigen::Vector3d inline_touch_plane_center_ = Eigen::Vector3d::Zero();
+  Eigen::Vector3d inline_touch_normal_ = Eigen::Vector3d::UnitX();
   size_t current_target_ = 0;
   int active_candidate_id_ = -1;
   int pending_passive_candidate_id_ = -1;
@@ -1278,6 +1331,7 @@ class Fig7GoalRunner {
   double touch_ready_distance_ = 1.0;
   double touch_end_distance_ = 1.0;
   double touch_speed_ = 0.2;
+  double inline_touch_slowdown_distance_ = 1.5;
   double touch_handoff_speed_ = 0.08;
   double touch_handoff_stable_time_ = 0.35;
   double touch_ready_tolerance_ = 0.12;
@@ -1308,6 +1362,8 @@ class Fig7GoalRunner {
   bool mission_path_pending_check_ = false;
   bool active_result_received_ = false;
   bool active_result_is_glass_ = false;
+  bool inline_touch_active_ = false;
+  bool inline_touch_slowdown_requested_ = false;
   bool geometric_detector_enabled_ = false;
   bool detector_candidates_logged_ = false;
   bool route_reset_sent_ = false;

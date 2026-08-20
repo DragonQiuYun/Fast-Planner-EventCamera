@@ -3,6 +3,9 @@
   <arg name="route_id" default="0"/>
   <arg name="drone_collision_box_size" default="1.00"/>
   <arg name="touch_speed" default="0.20"/>
+  <arg name="inline_touch_slowdown_distance" default="1.50"/>
+  <arg name="inline_touch_slow_scale" default="0.25"/>
+  <arg name="inline_touch_transition_duration" default="1.60"/>
   <arg name="passive_retreat_distance" default="1.20"/>
   <arg name="trajectory_fit_clearance" default="0.10"/>
   <include file="$(find plan_manage)/launch/navigation_benchmark.launch">
@@ -14,6 +17,13 @@
     <arg name="drone_collision_box_size"
          value="$(arg drone_collision_box_size)"/>
     <arg name="touch_speed" value="$(arg touch_speed)"/>
+    <arg name="inline_touch_enabled" value="true"/>
+    <arg name="inline_touch_slowdown_distance"
+         value="$(arg inline_touch_slowdown_distance)"/>
+    <arg name="inline_touch_slow_scale"
+         value="$(arg inline_touch_slow_scale)"/>
+    <arg name="inline_touch_transition_duration"
+         value="$(arg inline_touch_transition_duration)"/>
     <arg name="contact_recovery_enabled" value="true"/>
     <arg name="contact_recovery_speed" value="0.12"/>
     <arg name="passive_retreat_distance"

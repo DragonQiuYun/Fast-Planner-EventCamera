@@ -30,6 +30,11 @@
   <arg name="contact_recovery_speed" default="0.12" />
   <arg name="active_touch_speed" default="0.20" />
   <arg name="direct_motion_max_acc" default="0.40" />
+  <!-- Proposed-only execution-time scaling. This changes neither the A*
+       search nor the geometry/control points of the received B-spline. -->
+  <arg name="inline_touch_enabled" default="false" />
+  <arg name="inline_touch_slow_scale" default="0.25" />
+  <arg name="inline_touch_transition_duration" default="1.60" />
 
   <!-- main algorithm params -->
   <include file="$(find plan_manage)/launch/kino_algorithm.xml">
@@ -112,6 +117,12 @@
            value="$(arg active_touch_speed)" type="double"/>
     <param name="direct_motion/max_acc"
            value="$(arg direct_motion_max_acc)" type="double"/>
+    <param name="inline_touch/enabled"
+           value="$(arg inline_touch_enabled)" type="bool"/>
+    <param name="inline_touch/slow_scale"
+           value="$(arg inline_touch_slow_scale)" type="double"/>
+    <param name="inline_touch/transition_duration"
+           value="$(arg inline_touch_transition_duration)" type="double"/>
   </node>
 
   <node if="$(arg use_waypoint_generator)" pkg="waypoint_generator"
