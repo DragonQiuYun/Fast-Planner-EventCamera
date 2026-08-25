@@ -1,31 +1,29 @@
 <launch>
   <arg name="map_seed" default="7"/>
   <arg name="route_id" default="0"/>
+  <arg name="max_vel" default="0.80"/>
+  <arg name="max_acc" default="0.80"/>
   <arg name="drone_collision_box_size" default="1.00"/>
-  <arg name="touch_speed" default="0.20"/>
-  <arg name="inline_touch_slowdown_distance" default="1.50"/>
-  <arg name="inline_touch_slow_scale" default="0.25"/>
-  <arg name="inline_touch_transition_duration" default="1.60"/>
+  <arg name="touch_speed" default="0.30"/>
+  <arg name="touch_ready_distance" default="1.00"/>
+  <arg name="touch_yaw_rate" default="0.60"/>
   <arg name="passive_retreat_distance" default="1.20"/>
   <arg name="trajectory_fit_clearance" default="0.10"/>
   <include file="$(find plan_manage)/launch/navigation_benchmark.launch">
     <arg name="method" value="proposed"/>
     <arg name="map_seed" value="$(arg map_seed)"/>
     <arg name="route_id" value="$(arg route_id)"/>
+    <arg name="max_vel" value="$(arg max_vel)"/>
+    <arg name="max_acc" value="$(arg max_acc)"/>
     <!-- Proposed reuses the virtual-cube detector and direct normal recovery,
          but its first collision confirms the complete candidate surface. -->
     <arg name="drone_collision_box_size"
          value="$(arg drone_collision_box_size)"/>
     <arg name="touch_speed" value="$(arg touch_speed)"/>
-    <arg name="inline_touch_enabled" value="true"/>
-    <arg name="inline_touch_slowdown_distance"
-         value="$(arg inline_touch_slowdown_distance)"/>
-    <arg name="inline_touch_slow_scale"
-         value="$(arg inline_touch_slow_scale)"/>
-    <arg name="inline_touch_transition_duration"
-         value="$(arg inline_touch_transition_duration)"/>
+    <arg name="touch_ready_distance" value="$(arg touch_ready_distance)"/>
+    <arg name="touch_yaw_rate" value="$(arg touch_yaw_rate)"/>
     <arg name="contact_recovery_enabled" value="true"/>
-    <arg name="contact_recovery_speed" value="0.12"/>
+    <arg name="contact_recovery_speed" value="0.30"/>
     <arg name="passive_retreat_distance"
          value="$(arg passive_retreat_distance)"/>
     <arg name="trajectory_fit_clearance"

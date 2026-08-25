@@ -1,6 +1,8 @@
 <launch>
   <arg name="map_seed" default="7"/>
   <arg name="route_id" default="0"/>
+  <arg name="max_vel" default="0.80"/>
+  <arg name="max_acc" default="0.80"/>
   <!-- Known panes are ordinary inflated obstacles in this method. Keep the
        stock kinodynamic search instead of the contact-patch clearance ring. -->
   <arg name="trajectory_fit_clearance" default="0.0"/>
@@ -8,6 +10,8 @@
     <arg name="method" value="non_contact"/>
     <arg name="map_seed" value="$(arg map_seed)"/>
     <arg name="route_id" value="$(arg route_id)"/>
+    <arg name="max_vel" value="$(arg max_vel)"/>
+    <arg name="max_acc" value="$(arg max_acc)"/>
     <arg name="trajectory_fit_clearance"
          value="$(arg trajectory_fit_clearance)"/>
   </include>

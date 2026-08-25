@@ -8,17 +8,24 @@
   <arg name="max_acc" default="0.8"/>
   <arg name="max_contact_attempts" default="3"/>
   <arg name="drone_collision_box_size" default="1.00"/>
-  <arg name="touch_speed" default="0.20"/>
+  <arg name="touch_speed" default="0.30"/>
+  <arg name="touch_ready_distance" default="1.00"/>
+  <arg name="touch_yaw_rate" default="0.60"/>
   <arg name="contact_recovery_enabled" default="false"/>
-  <arg name="contact_recovery_speed" default="0.12"/>
+  <arg name="contact_recovery_speed" default="0.30"/>
+  <arg name="contact_approach_slowdown_enabled" default="false"/>
+  <arg name="contact_approach_speed" default="0.30"/>
+  <arg name="contact_approach_transition_duration" default="0.80"/>
+  <arg name="direct_motion_max_acc" default="0.80"/>
+  <arg name="collision_reaction_time" default="0.08"/>
+  <arg name="collision_guard_max" default="0.30"/>
   <arg name="passive_retreat_distance" default="0.75"/>
-  <arg name="inline_touch_enabled" default="false"/>
-  <arg name="inline_touch_slowdown_distance" default="1.50"/>
-  <arg name="inline_touch_slow_scale" default="0.25"/>
-  <arg name="inline_touch_transition_duration" default="1.60"/>
   <!-- Reserve room for the cubic B-spline to round a safe kinodynamic path
        corner. This does not change the displayed map or vehicle model. -->
   <arg name="trajectory_fit_clearance" default="0.10"/>
+  <!-- Trajectory-shape validation is shared by all three methods; only their
+       glass-handling policy differs. -->
+  <arg name="reject_path_backtracking" default="true"/>
 
   <include file="$(find plan_manage)/launch/kino_replan.launch">
     <!-- Use simulator ground-truth odometry consistently for planning,
@@ -45,6 +52,8 @@
     <arg name="optimization_control_point_bound" value="0.80"/>
     <arg name="trajectory_fit_clearance"
          value="$(arg trajectory_fit_clearance)"/>
+    <arg name="reject_path_backtracking"
+         value="$(arg reject_path_backtracking)"/>
     <!-- The benchmark runner sends a latched nav_msgs/Path directly to the planner. -->
     <arg name="use_waypoint_generator" value="false"/>
     <!-- The contact modes check a conservative vehicle cube against real
@@ -58,12 +67,15 @@
     <arg name="contact_recovery_speed"
          value="$(arg contact_recovery_speed)"/>
     <arg name="active_touch_speed" value="$(arg touch_speed)"/>
-    <arg name="direct_motion_max_acc" value="0.40"/>
-    <arg name="inline_touch_enabled" value="$(arg inline_touch_enabled)"/>
-    <arg name="inline_touch_slow_scale"
-         value="$(arg inline_touch_slow_scale)"/>
-    <arg name="inline_touch_transition_duration"
-         value="$(arg inline_touch_transition_duration)"/>
+    <arg name="active_touch_max_yaw_rate" value="$(arg touch_yaw_rate)"/>
+    <arg name="direct_motion_max_acc"
+         value="$(arg direct_motion_max_acc)"/>
+    <arg name="contact_approach_slowdown_enabled"
+         value="$(arg contact_approach_slowdown_enabled)"/>
+    <arg name="contact_approach_speed"
+         value="$(arg contact_approach_speed)"/>
+    <arg name="contact_approach_transition_duration"
+         value="$(arg contact_approach_transition_duration)"/>
     <!-- Benchmark modes manage glass occupancy dynamically. -->
     <arg name="glass_detectable" value="false"/>
   </include>
@@ -101,21 +113,27 @@
     <!-- Stabilize the controller at the measured start before planning. -->
     <param name="start_delay" value="2.0"/>
     <param name="goal_tolerance" value="0.45"/>
-    <param name="touch_ready_distance" value="1.0"/>
+    <param name="touch_ready_distance" value="$(arg touch_ready_distance)"/>
     <param name="touch_end_distance" value="1.0"/>
     <param name="touch_speed" value="$(arg touch_speed)"/>
-    <param name="inline_touch_slowdown_distance"
-           value="$(arg inline_touch_slowdown_distance)"/>
-    <!-- Legacy direct-touch tolerances are retained for compatibility; the
-         proposed launch now stays on the mission spline and time-scales it. -->
+    <!-- Proposed action handoff: stop the interrupted mission spline and
+         require a measured near-hover state before ready/touch execution. -->
     <param name="touch_handoff_speed" value="0.05"/>
     <param name="touch_handoff_stable_time" value="0.35"/>
     <param name="touch_ready_tolerance" value="0.06"/>
+    <param name="touch_yaw_tolerance" value="0.08"/>
+    <param name="touch_yaw_rate_tolerance" value="0.10"/>
+    <param name="touch_alignment_timeout" value="15.0"/>
     <!-- Collision recovery: leave the 0.60 m latch radius before A* is
          allowed to resume, so one contact cannot retrigger immediately. -->
     <param name="passive_retreat_distance"
            value="$(arg passive_retreat_distance)"/>
     <param name="passive_release_distance" value="0.60"/>
-    <param name="passive_retreat_speed" value="0.12"/>
+    <param name="passive_retreat_speed" value="$(arg contact_recovery_speed)"/>
+    <param name="collision_reaction_time"
+           value="$(arg collision_reaction_time)"/>
+    <param name="collision_brake_acceleration"
+           value="$(arg direct_motion_max_acc)"/>
+    <param name="collision_guard_max" value="$(arg collision_guard_max)"/>
   </node>
 </launch>

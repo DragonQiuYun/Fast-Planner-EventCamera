@@ -43,6 +43,11 @@ int KinodynamicAstar::search(Eigen::Vector3d start_pt, Eigen::Vector3d start_v, 
 {
   start_vel_ = start_v;
   start_acc_ = start_a;
+  // Keep the search and the subsequent cruise-altitude B-spline fitting in
+  // the same free-space slice.  Previously the search could climb over a
+  // newly committed contact patch and applyCruiseAltitude() then projected
+  // that safe 3-D path back through the patch at mission height.
+  active_cruise_altitude_ = end_pt(2);
 
   PathNodePtr cur_node = path_node_pool_[0];
   cur_node->parent = NULL;
@@ -334,6 +339,10 @@ void KinodynamicAstar::setParam(ros::NodeHandle& nh)
   nh.param("search/lambda_heu", lambda_heu_, -1.0);
   nh.param("search/trajectory_fit_clearance", trajectory_fit_clearance_, 0.0);
   trajectory_fit_clearance_ = max(0.0, trajectory_fit_clearance_);
+  nh.param("search/lock_cruise_altitude", lock_cruise_altitude_, false);
+  nh.param("search/cruise_altitude_tolerance", cruise_altitude_tolerance_, 0.08);
+  cruise_altitude_tolerance_ = max(0.02, cruise_altitude_tolerance_);
+  active_cruise_altitude_ = 0.0;
   nh.param("search/allocate_num", allocate_num_, -1);
   nh.param("search/check_num", check_num_, -1);
   nh.param("search/optimistic", optimistic_, true);
@@ -360,7 +369,19 @@ void KinodynamicAstar::retrievePath(PathNodePtr end_node)
 
 bool KinodynamicAstar::isTrajectoryPointSafe(const Eigen::Vector3d& pos) const
 {
-  if (edt_environment_->sdf_map_->getInflateOccupancy(pos) != 0)
+  Eigen::Vector3d collision_query = pos;
+  if (lock_cruise_altitude_)
+  {
+    if (std::abs(pos(2) - active_cruise_altitude_) > cruise_altitude_tolerance_)
+      return false;
+
+    // Test the exact height used by applyCruiseAltitude().  This prevents a
+    // dynamically valid path a few centimetres above/below a contact voxel
+    // from becoming occupied only after it is flattened for spline fitting.
+    collision_query(2) = active_cruise_altitude_;
+  }
+
+  if (edt_environment_->sdf_map_->getInflateOccupancy(collision_query) != 0)
     return false;
 
   if (trajectory_fit_clearance_ <= 1e-6)
@@ -379,7 +400,8 @@ bool KinodynamicAstar::isTrajectoryPointSafe(const Eigen::Vector3d& pos) const
         continue;
       const Eigen::Vector3d offset(dx * trajectory_fit_clearance_,
                                    dy * trajectory_fit_clearance_, 0.0);
-      if (edt_environment_->sdf_map_->getInflateOccupancy(pos + offset) != 0)
+      if (edt_environment_->sdf_map_->getInflateOccupancy(
+              collision_query + offset) != 0)
         return false;
     }
   }

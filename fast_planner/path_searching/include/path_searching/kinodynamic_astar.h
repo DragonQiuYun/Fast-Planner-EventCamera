@@ -6,6 +6,7 @@
 #include <ros/ros.h>
 #include <Eigen/Eigen>
 #include <boost/functional/hash.hpp>
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <queue>
@@ -127,6 +128,9 @@ class KinodynamicAstar {
   double max_vel_, max_acc_;
   double w_time_, horizon_, lambda_heu_;
   double trajectory_fit_clearance_;
+  bool lock_cruise_altitude_;
+  double cruise_altitude_tolerance_;
+  double active_cruise_altitude_;
   int allocate_num_, check_num_;
   double tie_breaker_;
   bool optimistic_;

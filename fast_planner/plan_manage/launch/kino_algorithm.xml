@@ -25,6 +25,7 @@
   <arg name="optimization_control_point_bound" default="10.0"/>
   <arg name="trajectory_fit_clearance" default="0.0"/>
   <arg name="contact_fit_fallback_enabled" default="false"/>
+  <arg name="reject_path_backtracking" default="false"/>
 
   <arg name="point_num"/>
   <arg name="point0_x"/>
@@ -133,6 +134,8 @@
     <param name="manager/lock_cruise_altitude" value="$(arg lock_cruise_altitude)" type="bool"/>
     <param name="manager/contact_fit_fallback_enabled"
            value="$(arg contact_fit_fallback_enabled)" type="bool"/>
+    <param name="manager/reject_path_backtracking"
+           value="$(arg reject_path_backtracking)" type="bool"/>
 
   <!-- full-map geometric path searching -->
     <param name="astar/resolution_astar" value="0.2" type="double"/>
@@ -151,6 +154,11 @@
     <param name="search/lambda_heu" value="5.0" type="double"/>
     <param name="search/trajectory_fit_clearance"
            value="$(arg trajectory_fit_clearance)" type="double"/>
+    <!-- Search in the same height slice later used by the fitted B-spline.
+         Otherwise a safe 3-D kino path can become occupied when flattened. -->
+    <param name="search/lock_cruise_altitude"
+           value="$(arg lock_cruise_altitude)" type="bool"/>
+    <param name="search/cruise_altitude_tolerance" value="0.08" type="double"/>
     <param name="search/resolution_astar" value="0.1" type="double"/>
     <param name="search/time_resolution" value="0.8" type="double"/>
     <param name="search/margin" value="0.2" type="double"/>

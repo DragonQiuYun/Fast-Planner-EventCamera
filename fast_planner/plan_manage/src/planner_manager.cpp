@@ -50,8 +50,12 @@ void FastPlannerManager::initPlanModules(ros::NodeHandle& nh) {
   nh.param("manager/lock_cruise_altitude", pp_.lock_cruise_altitude_, false);
   nh.param("manager/contact_fit_fallback_enabled",
            pp_.contact_fit_fallback_enabled_, false);
+  nh.param("manager/reject_path_backtracking",
+           pp_.reject_path_backtracking_, false);
   ROS_INFO("[planner] contact-specific trajectory fitting: %s",
            pp_.contact_fit_fallback_enabled_ ? "enabled" : "disabled");
+  ROS_INFO("[planner] local B-spline backtracking rejection: %s",
+           pp_.reject_path_backtracking_ ? "enabled" : "disabled");
 
   bool use_geometric_path, use_kinodynamic_path, use_topo_path, use_optimization, use_active_perception;
   nh.param("manager/use_geometric_path", use_geometric_path, false);
@@ -230,35 +234,52 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
       }
 
       const double lookahead = max(2.5, min(5.0, pp_.local_traj_len_ - 0.5));
-      double traversed = 0.0;
       bool selected_local_end = false;
 
-      for (size_t i = 1; i < global_path.size(); ++i) {
-        const Eigen::Vector3d segment = global_path[i] - global_path[i - 1];
-        const double segment_length = segment.norm();
-        if (segment_length < 1e-6) continue;
-        if (traversed + segment_length >= lookahead) {
-          const double ratio = (lookahead - traversed) / segment_length;
-          local_end_pt = global_path[i - 1] + ratio * segment;
-          // The full-map guide chooses indoor XY connectivity only.  Keep the
-          // local trajectory at the mission cruise altitude instead of
-          // inheriting arbitrary vertical tie-breaking from grid A*.
-          local_end_pt(2) = end_pt(2);
-          // Do not impose a synthetic terminal tangent on the internal guide
-          // point. Kinodynamic A* connects to this state with a cubic shot;
-          // if its current velocity differs from that imposed tangent, the
-          // shot can overshoot and return, creating the yellow loops visible
-          // in RViz. Keep the mission's original (normally zero) end velocity,
-          // while ordinary rolling replans preserve continuity at the start.
-          local_end_vel = end_vel;
-          selected_local_end = true;
-          break;
+      // Work in arc length on the string-pulled global path. Recomputing a
+      // temporary endpoint on a different straight segment is unavoidable as
+      // the vehicle passes a doorway, but its terminal direction must not jump
+      // from "stop here" to an unrelated direction on the following cycle.
+      vector<double> global_arc(global_path.size(), 0.0);
+      for (size_t i = 1; i < global_path.size(); ++i)
+        global_arc[i] = global_arc[i - 1] +
+            (global_path[i] - global_path[i - 1]).norm();
+
+      auto sampleGlobalPath = [&](const double requested_arc)
+          -> Eigen::Vector3d {
+        if (global_path.empty()) return end_pt;
+        const double arc = max(0.0, min(requested_arc, global_arc.back()));
+        for (size_t i = 1; i < global_path.size(); ++i) {
+          const double segment_length = global_arc[i] - global_arc[i - 1];
+          if (segment_length < 1e-6 || arc > global_arc[i]) continue;
+          const double ratio =
+              (arc - global_arc[i - 1]) / segment_length;
+          return global_path[i - 1] +
+              max(0.0, min(1.0, ratio)) *
+                  (global_path[i] - global_path[i - 1]);
         }
-        traversed += segment_length;
+        return global_path.back();
+      };
+
+      if (!global_path.empty() && global_arc.back() > lookahead + 1e-3) {
+        local_end_pt = sampleGlobalPath(lookahead);
+        // The full-map guide chooses indoor XY connectivity only. Keep the
+        // local trajectory at the mission cruise altitude.
+        local_end_pt(2) = end_pt(2);
+        // Do not impose a nonzero terminal tangent on this artificial local
+        // endpoint. Kinodynamic A* closes the final state with a cubic shot;
+        // when the requested tangent differs from the current state, that
+        // shot may overshoot the endpoint and return, producing the large
+        // yellow hairpins seen in non_contact. Rolling replans already carry
+        // the preceding spline's start velocity, so zero here is a distant
+        // boundary condition rather than an intermediate navigation stop.
+        local_end_vel = end_vel;
+        selected_local_end = true;
       }
 
       if (selected_local_end) {
-        ROS_INFO("[global guide] local endpoint (%.2f, %.2f, %.2f), mission goal unchanged",
+        ROS_INFO("[global guide] stable local endpoint (%.2f, %.2f, %.2f), "
+                 "mission goal unchanged",
                  local_end_pt(0), local_end_pt(1), local_end_pt(2));
       }
     } else {
@@ -301,10 +322,18 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   double kino_path_length = 0.0;
   bool kino_path_safe = true;
   Eigen::Vector3d kino_unsafe_sample = Eigen::Vector3d::Zero();
-  for (const Eigen::Vector3d& sample : plan_data_.kino_path_) {
-    if (edt_environment_->sdf_map_->getInflateOccupancy(sample) != 0) {
+  for (size_t i = 0; i < plan_data_.kino_path_.size(); ++i) {
+    Eigen::Vector3d collision_sample = plan_data_.kino_path_[i];
+    if (pp_.lock_cruise_altitude_ && plan_data_.kino_path_.size() > 1) {
+      const double ratio = static_cast<double>(i) /
+                           static_cast<double>(plan_data_.kino_path_.size() - 1);
+      collision_sample(2) =
+          start_pt(2) + ratio * (local_end_pt(2) - start_pt(2));
+    }
+    if (edt_environment_->sdf_map_->getInflateOccupancy(collision_sample) !=
+        0) {
       kino_path_safe = false;
-      kino_unsafe_sample = sample;
+      kino_unsafe_sample = collision_sample;
       break;
     }
   }
@@ -424,6 +453,112 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     }
     length += (candidate.evaluateDeBoorT(duration) - previous).norm();
     return length;
+  };
+
+  // A curve can be collision-free and only moderately longer than A*, yet
+  // still contain a local U-turn. Global length thresholds do not reliably
+  // detect that shape. Build a lightweight arc-length reference from the
+  // actual Kinodynamic A* samples and require contact_based fits to make
+  // monotonic progress along it.
+  vector<Eigen::Vector3d> path_reference;
+  vector<double> path_reference_arc;
+  if (pp_.reject_path_backtracking_ &&
+      plan_data_.kino_path_.size() >= 2) {
+    constexpr double kReferenceSpacing = 0.03;
+    path_reference.push_back(plan_data_.kino_path_.front());
+    for (size_t i = 1; i + 1 < plan_data_.kino_path_.size(); ++i) {
+      if ((plan_data_.kino_path_[i] - path_reference.back()).norm() >=
+          kReferenceSpacing)
+        path_reference.push_back(plan_data_.kino_path_[i]);
+    }
+    if ((plan_data_.kino_path_.back() - path_reference.back()).norm() > 1e-6)
+      path_reference.push_back(plan_data_.kino_path_.back());
+
+    path_reference_arc.resize(path_reference.size(), 0.0);
+    for (size_t i = 1; i < path_reference.size(); ++i)
+      path_reference_arc[i] =
+          path_reference_arc[i - 1] +
+          (path_reference[i] - path_reference[i - 1]).norm();
+  }
+
+  auto trajectoryFollowsSearchPath = [&](
+      const Eigen::MatrixXd& points, const double interval,
+      double& max_backtrack, double& max_excess,
+      double& max_lateral_deviation) {
+    max_backtrack = 0.0;
+    max_excess = 0.0;
+    max_lateral_deviation = 0.0;
+    if (!pp_.reject_path_backtracking_) return true;
+    if (path_reference.size() < 2 ||
+        path_reference_arc.size() != path_reference.size())
+      return false;
+
+    NonUniformBspline candidate(points, 3, interval);
+    const double duration = candidate.getTimeSum();
+    const double sample_step =
+        min(0.02, max(0.005, interval / 10.0));
+    Eigen::Vector3d previous = candidate.evaluateDeBoorT(0.0);
+    double travelled = 0.0;
+    double start_progress = 0.0;
+    double furthest_progress = 0.0;
+    bool have_start_progress = false;
+
+    for (double time = 0.0; time <= duration + 1e-6;
+         time += sample_step) {
+      const double sample_time = min(time, duration);
+      const Eigen::Vector3d sample = candidate.evaluateDeBoorT(sample_time);
+      if (have_start_progress) travelled += (sample - previous).norm();
+      previous = sample;
+
+      double best_distance_sq = std::numeric_limits<double>::infinity();
+      double best_progress = 0.0;
+      for (size_t segment = 1; segment < path_reference.size(); ++segment) {
+        const Eigen::Vector3d delta =
+            path_reference[segment] - path_reference[segment - 1];
+        const double length_sq = delta.squaredNorm();
+        if (length_sq < 1e-10) continue;
+        const double ratio = max(
+            0.0, min(1.0,
+                     (sample - path_reference[segment - 1]).dot(delta) /
+                         length_sq));
+        const Eigen::Vector3d projection =
+            path_reference[segment - 1] + ratio * delta;
+        const double distance_sq = (sample - projection).squaredNorm();
+        if (distance_sq < best_distance_sq) {
+          best_distance_sq = distance_sq;
+          best_progress = path_reference_arc[segment - 1] +
+                          ratio * sqrt(length_sq);
+        }
+      }
+      if (!std::isfinite(best_distance_sq)) return false;
+
+      if (!have_start_progress) {
+        start_progress = best_progress;
+        have_start_progress = true;
+      }
+      const double relative_progress = best_progress - start_progress;
+      max_backtrack = max(max_backtrack,
+                          furthest_progress - relative_progress);
+      furthest_progress = max(furthest_progress, relative_progress);
+      max_excess = max(max_excess, travelled - furthest_progress);
+      max_lateral_deviation =
+          max(max_lateral_deviation, sqrt(best_distance_sq));
+    }
+
+    // A wall-avoiding spline may legitimately be offset from the sampled A*
+    // centreline. Reject an actual reversal unconditionally, but classify a
+    // lateral alternative as a loop only when it also adds substantial travel.
+    // This keeps the guard useful for all three benchmark methods without
+    // repeating the overly strict contact failure where backtrack was 0.00 m.
+    constexpr double kMaxBacktrack = 0.18;
+    const double reference_length = path_reference_arc.back();
+    const double excess_limit = max(0.80, 0.20 * reference_length);
+    constexpr double kLargeLateralDeviation = 0.60;
+    const bool actual_reverse = max_backtrack > kMaxBacktrack;
+    const bool loop_detour =
+        max_excess > excess_limit &&
+        max_lateral_deviation > kLargeLateralDeviation;
+    return !actual_reverse && !loop_detour;
   };
 
   // Fast-Planner's stock parameterization solves K position equations plus
@@ -601,6 +736,16 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
   // Kinodynamic A* result, but it may not replace it with a large detour.
   const double front_end_length = trajectoryLength(search_ctrl_pts, ts);
   const double optimized_length = trajectoryLength(ctrl_pts, ts);
+  double front_backtrack = 0.0, front_excess = 0.0,
+         front_lateral_deviation = 0.0;
+  double optimized_backtrack = 0.0, optimized_excess = 0.0,
+         optimized_lateral_deviation = 0.0;
+  const bool front_end_consistent = trajectoryFollowsSearchPath(
+      search_ctrl_pts, ts, front_backtrack, front_excess,
+      front_lateral_deviation);
+  const bool optimizer_consistent = trajectoryFollowsSearchPath(
+      ctrl_pts, ts, optimized_backtrack, optimized_excess,
+      optimized_lateral_deviation);
   double max_control_shift = 0.0;
   if (ctrl_pts.rows() == search_ctrl_pts.rows()) {
     for (int i = 0; i < ctrl_pts.rows(); ++i) {
@@ -610,19 +755,33 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
     }
   }
   const bool front_end_distorted =
-      kino_path_length > 1e-3 &&
-      front_end_length > max(kino_path_length + 0.50,
-                             1.30 * kino_path_length);
+      (kino_path_length > 1e-3 &&
+       front_end_length > max(kino_path_length + 0.50,
+                              1.30 * kino_path_length)) ||
+      !front_end_consistent;
   const bool optimizer_distorted =
       optimized_length > max(front_end_length + 0.50,
                              1.30 * front_end_length) ||
       (kino_path_length > 1e-3 &&
        optimized_length > max(kino_path_length + 0.75,
                               1.35 * kino_path_length)) ||
-      max_control_shift > 1.50;
+      max_control_shift > 1.50 || !optimizer_consistent;
+
+  if (pp_.reject_path_backtracking_ && !optimizer_consistent) {
+    ROS_WARN("[kino replan] rejected locally backtracking B-spline "
+             "(backtrack %.2f m, excess travel %.2f m, lateral %.2f m)",
+             optimized_backtrack, optimized_excess,
+             optimized_lateral_deviation);
+  }
+  if (pp_.reject_path_backtracking_ && !front_end_consistent) {
+    ROS_WARN("[kino replan] front-end fit also leaves/reverses the A* path "
+             "(backtrack %.2f m, excess travel %.2f m, lateral %.2f m)",
+             front_backtrack, front_excess, front_lateral_deviation);
+  }
 
   Eigen::Vector3d optimized_unsafe_sample = Eigen::Vector3d::Zero();
   Eigen::Vector3d refined_unsafe_sample = Eigen::Vector3d::Zero();
+  bool geometry_preserving_fallback = false;
   const bool optimized_safe =
       trajectoryIsSafe(ctrl_pts, ts, optimized_unsafe_sample);
   if (!optimized_safe || optimizer_distorted) {
@@ -664,7 +823,12 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
             kino_path_length > 1e-3 &&
             refined_length > max(kino_path_length + 0.50,
                                  1.30 * kino_path_length);
-        if (!refined_distorted && trajectoryIsSafe(
+        double refined_backtrack = 0.0, refined_excess = 0.0,
+               refined_lateral_deviation = 0.0;
+        const bool refined_consistent = trajectoryFollowsSearchPath(
+            refined_ctrl_pts, refined_ts, refined_backtrack, refined_excess,
+            refined_lateral_deviation);
+        if (!refined_distorted && refined_consistent && trajectoryIsSafe(
                 refined_ctrl_pts, refined_ts, refined_unsafe_sample)) {
           ctrl_pts = refined_ctrl_pts;
           ts = refined_ts;
@@ -688,12 +852,20 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
       double preserving_length = 0.0;
       if (buildPolylinePreservingSpline(preserving_ctrl_pts, preserving_ts,
                                         preserving_length)) {
+        // buildPolylinePreservingSpline has already checked every source
+        // segment, every generated B-spline sample, and its total length. Its
+        // greedy line-of-sight simplification may legitimately lie more than
+        // the generic 0.45 m lateral-reference threshold from a curved Kino
+        // path, but it cannot cross the committed contact voxel or reverse
+        // through an unchecked span. Do not reject this last safe fallback a
+        // second time using a metric intended for soft NLOpt output.
         ctrl_pts = preserving_ctrl_pts;
         ts = preserving_ts;
         recovered = true;
-        ROS_WARN("[kino replan] fitted splines cut the new contact voxel; "
-                 "using geometry-preserving A* spline (length %.2f m, "
-                 "%d controls)",
+        geometry_preserving_fallback = true;
+        ROS_WARN("[kino replan] fitted splines cut or reversed near the "
+                 "new contact voxel; using collision-checked, "
+                 "geometry-preserving A* spline (length %.2f m, %d controls)",
                  preserving_length, static_cast<int>(ctrl_pts.rows()));
       }
     }
@@ -719,6 +891,12 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
         if (blended_length > allowed_length) continue;
         Eigen::Vector3d blended_unsafe_sample;
         if (!trajectoryIsSafe(blended, ts, blended_unsafe_sample)) continue;
+        double blended_backtrack = 0.0, blended_excess = 0.0,
+               blended_lateral_deviation = 0.0;
+        if (!trajectoryFollowsSearchPath(
+                blended, ts, blended_backtrack, blended_excess,
+                blended_lateral_deviation))
+          continue;
         if (blended_length < best_length) {
           best_blend = blended;
           best_length = blended_length;
@@ -756,6 +934,17 @@ bool FastPlannerManager::kinodynamicReplan(Eigen::Vector3d start_pt, Eigen::Vect
                   optimized_unsafe_sample(2));
       return false;
     }
+  }
+
+  double final_backtrack = 0.0, final_excess = 0.0,
+         final_lateral_deviation = 0.0;
+  if (!geometry_preserving_fallback && !trajectoryFollowsSearchPath(
+          ctrl_pts, ts, final_backtrack, final_excess,
+          final_lateral_deviation)) {
+    ROS_ERROR("[kino replan] refusing locally looping contact trajectory "
+              "(backtrack %.2f m, excess travel %.2f m, lateral %.2f m)",
+              final_backtrack, final_excess, final_lateral_deviation);
+    return false;
   }
 
   t_opt = (ros::Time::now() - t1).toSec();

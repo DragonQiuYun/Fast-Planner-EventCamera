@@ -65,16 +65,25 @@ class Fig7GoalRunner {
     nh_.param("goal_tolerance", goal_tolerance_, 0.45);
     nh_.param("touch_ready_distance", touch_ready_distance_, 1.0);
     nh_.param("touch_end_distance", touch_end_distance_, 1.0);
-    nh_.param("touch_speed", touch_speed_, 0.2);
-    nh_.param("inline_touch_slowdown_distance",
-              inline_touch_slowdown_distance_, 1.5);
+    nh_.param("touch_speed", touch_speed_, 0.3);
     nh_.param("touch_handoff_speed", touch_handoff_speed_, 0.08);
     nh_.param("touch_handoff_stable_time", touch_handoff_stable_time_, 0.35);
     nh_.param("touch_ready_tolerance", touch_ready_tolerance_, 0.12);
+    nh_.param("touch_yaw_tolerance", touch_yaw_tolerance_, 0.08);
+    nh_.param("touch_yaw_rate_tolerance", touch_yaw_rate_tolerance_, 0.10);
+    nh_.param("touch_alignment_timeout", touch_alignment_timeout_, 15.0);
     nh_.param("passive_retreat_distance", passive_retreat_distance_, 0.75);
-    nh_.param("passive_retreat_speed", passive_retreat_speed_, 0.12);
+    nh_.param("passive_retreat_speed", passive_retreat_speed_, 0.30);
     nh_.param("passive_release_distance", passive_release_distance_, 0.60);
     nh_.param("drone_collision_box_size", drone_collision_box_size_, 1.0);
+    nh_.param("collision_reaction_time", collision_reaction_time_, 0.08);
+    nh_.param("collision_brake_acceleration",
+              collision_brake_acceleration_, 0.80);
+    nh_.param("collision_guard_max", collision_guard_max_, 0.30);
+    collision_reaction_time_ = std::max(0.0, collision_reaction_time_);
+    collision_brake_acceleration_ =
+        std::max(0.05, collision_brake_acceleration_);
+    collision_guard_max_ = std::max(0.0, collision_guard_max_);
     nh_.param<std::string>("odom_topic", odom_topic_, "/visual_slam/odom");
     nh_.param("random_seed", random_seed_, 7);
     nh_.param("start_x_min", start_x_min_, 5.8);
@@ -152,8 +161,8 @@ class Fig7GoalRunner {
         "/active_touch/target", 1);
     touch_done_pub_ =
         nh_.advertise<std_msgs::Empty>("/active_touch/done", 1);
-    inline_touch_slowdown_pub_ =
-        nh_.advertise<std_msgs::Bool>("/active_touch/slowdown", 1, true);
+    contact_approach_slowdown_pub_ =
+        nh_.advertise<std_msgs::Bool>("/contact_based/slowdown", 1, true);
     route_reset_pub_ = nh_.advertise<geometry_msgs::PoseStamped>(
         "/route/reset_pose", 1, true);
     route_reset_done_pub_ = nh_.advertise<std_msgs::Empty>(
@@ -162,6 +171,7 @@ class Fig7GoalRunner {
         nh_.advertise<std_msgs::Int32>("/fig7/active_candidate", 1, true);
     geometric_detector_enabled_ =
         method_ == "contact_based" || method_ == "proposed";
+    publishContactApproachSlowdown(false, true);
     if (geometric_detector_enabled_) {
       geometric_collision_request_pub_ = nh_.advertise<std_msgs::Int32>(
           "/fig7/geometric_collision_request", 10);
@@ -225,6 +235,7 @@ class Fig7GoalRunner {
     FOLLOW_MISSION,
     SETTLE_FOR_READY,
     GO_TO_READY,
+    ALIGN_FOR_TOUCH,
     EXECUTE_TOUCH,
     STOP_AFTER_CONTACT,
     RETURN_TO_READY,
@@ -285,6 +296,10 @@ class Fig7GoalRunner {
                orientation.x * orientation.y),
         1.0 - 2.0 * (orientation.y * orientation.y +
                      orientation.z * orientation.z));
+    current_yaw_rate_ = msg->twist.twist.angular.z;
+    current_velocity_ = Eigen::Vector3d(
+        msg->twist.twist.linear.x, msg->twist.twist.linear.y,
+        msg->twist.twist.linear.z);
     current_speed_ = std::sqrt(
         std::pow(msg->twist.twist.linear.x, 2) +
         std::pow(msg->twist.twist.linear.y, 2) +
@@ -314,6 +329,7 @@ class Fig7GoalRunner {
     // This is the primary contact detector. Running it directly in the
     // ground-truth odometry callback lets us stop the old spline immediately,
     // without waiting for the map generator's comparatively heavy cloud loop.
+    if (method_ == "contact_based") updateContactApproachSpeed();
     if (geometric_detector_enabled_) detectGeometricGlassCollision();
   }
 
@@ -380,6 +396,120 @@ class Fig7GoalRunner {
                candidate.center.z() + 0.5 * candidate.height;
   }
 
+  bool vehicleStoppingSweepIntersectsCandidate(
+      const CandidateSurface& candidate, double& guard_distance) const {
+    guard_distance = 0.0;
+    const double c = cos(candidate.yaw);
+    const double s = sin(candidate.yaw);
+    const Eigen::Vector3d tangent(c, s, 0.0);
+    const Eigen::Vector3d normal(-s, c, 0.0);
+    const Eigen::Vector3d delta = toEigen(current_) - candidate.center;
+    const double signed_normal_distance = delta.dot(normal);
+    const double side = signed_normal_distance >= 0.0 ? 1.0 : -1.0;
+    const double closing_speed =
+        -side * current_velocity_.dot(normal);
+    if (closing_speed <= 0.01) return false;
+
+    // The geometric cube test is exact at the latest odometry sample, but the
+    // corresponding recovery command reaches the controller one or two ROS
+    // callbacks later and still needs finite braking distance. Check the
+    // swept stopping envelope as well, without changing the displayed model
+    // or the configured 1 m collision cube.
+    // traj_server's C2 braking segment uses roughly
+    // T=1.6*v/a and advances about 0.5*T*v before reaching zero speed. Match
+    // that commanded motion instead of the shorter bang-bang v^2/(2a)
+    // estimate, otherwise a fast approach can still visually cross the pane
+    // while the smooth brake is being executed.
+    const double braking_distance =
+        closing_speed * collision_reaction_time_ +
+        0.8 * closing_speed * closing_speed /
+            std::max(0.05, collision_brake_acceleration_);
+    guard_distance = std::min(collision_guard_max_, braking_distance);
+
+    const double vehicle_half = 0.5 * drone_collision_box_size_;
+    const double normal_projection =
+        vehicle_half * (fabs(normal.x()) + fabs(normal.y()));
+    const double tangent_projection =
+        vehicle_half * (fabs(tangent.x()) + fabs(tangent.y()));
+    const bool reaches_plane =
+        fabs(signed_normal_distance) <= normal_projection +
+            0.5 * candidate.thickness + guard_distance;
+    const bool overlaps_width =
+        fabs(delta.dot(tangent)) <=
+            0.5 * candidate.width + tangent_projection;
+    const bool overlaps_height =
+        current_.z + vehicle_half >=
+            candidate.center.z() - 0.5 * candidate.height &&
+        current_.z - vehicle_half <=
+            candidate.center.z() + 0.5 * candidate.height;
+    return reaches_plane && overlaps_width && overlaps_height;
+  }
+
+  void publishContactApproachSlowdown(const bool enabled,
+                                      const bool force = false,
+                                      const bool resume_planner = true) {
+    if (method_ != "contact_based") return;
+    if (!force && contact_approach_slowdown_active_ == enabled) return;
+    std_msgs::Bool message;
+    message.data = enabled;
+    contact_approach_slowdown_pub_.publish(message);
+    // Keep the currently executing spline intact throughout the low-speed
+    // approach. Periodic Fast-Planner replans would otherwise replace it with
+    // a native-time spline and cancel the execution-clock slowdown. Pausing
+    // here does not stop traj_server: the vehicle keeps following exactly the
+    // same geometric mission path, only at the lower contact speed.
+    if (enabled) {
+      publishPlanningPause(true);
+      contact_approach_planner_paused_ = true;
+    } else if (contact_approach_planner_paused_) {
+      if (resume_planner && state_ == FOLLOW_MISSION)
+        publishPlanningPause(false);
+      contact_approach_planner_paused_ = false;
+    }
+    contact_approach_slowdown_active_ = enabled;
+    ROS_INFO("[contact_based] passive approach speed: %s",
+             enabled ? "low" : "mission cruise");
+  }
+
+  void updateContactApproachSpeed() {
+    bool should_slow = false;
+    // Arm only after mission execution has actually started. This avoids a
+    // startup deadlock if a route happens to begin inside the 1 m approach
+    // band: the planner must first be allowed to publish its initial spline.
+    // Once armed, keep the band active even during a brief controller hover.
+    if (have_odom_ && goal_sent_ && state_ == FOLLOW_MISSION &&
+        (contact_approach_slowdown_active_ || current_speed_ > 0.03)) {
+      const double vehicle_half = 0.5 * drone_collision_box_size_;
+      for (const auto& entry : candidates_) {
+        const CandidateSurface& candidate = entry.second;
+        if (candidate.resolved ||
+            resolved_candidates_.count(candidate.id) != 0)
+          continue;
+
+        const Eigen::Vector3d tangent(cos(candidate.yaw), sin(candidate.yaw),
+                                      0.0);
+        const Eigen::Vector3d normal(-sin(candidate.yaw), cos(candidate.yaw),
+                                     0.0);
+        const Eigen::Vector3d delta = toEigen(current_) - candidate.center;
+        const double normal_distance = fabs(delta.dot(normal));
+        const double tangent_distance = fabs(delta.dot(tangent));
+        const bool overlaps_pane_width =
+            tangent_distance <= 0.5 * candidate.width + vehicle_half;
+        const bool overlaps_pane_height =
+            current_.z + vehicle_half >=
+                candidate.center.z() - 0.5 * candidate.height &&
+            current_.z - vehicle_half <=
+                candidate.center.z() + 0.5 * candidate.height;
+        if (normal_distance <= touch_ready_distance_ &&
+            overlaps_pane_width && overlaps_pane_height) {
+          should_slow = true;
+          break;
+        }
+      }
+    }
+    publishContactApproachSlowdown(should_slow);
+  }
+
   void detectGeometricGlassCollision() {
     if (!geometric_detector_enabled_ || !have_odom_ || !goal_sent_) return;
     const bool passive_detection =
@@ -394,16 +524,24 @@ class Fig7GoalRunner {
       if (!candidate.is_real_glass || candidate.resolved) continue;
       if (active_detection && candidate.id != active_candidate_id_) continue;
       if (resolved_candidates_.count(candidate.id) != 0) continue;
-      if (!vehicleCubeIntersectsCandidate(candidate)) continue;
+      const bool exact_cube_intersection =
+          vehicleCubeIntersectsCandidate(candidate);
+      double stopping_guard = 0.0;
+      const bool stopping_sweep_intersection =
+          !exact_cube_intersection &&
+          vehicleStoppingSweepIntersectsCandidate(candidate, stopping_guard);
+      if (!exact_cube_intersection && !stopping_sweep_intersection) continue;
 
       const Eigen::Vector3d normal(-sin(candidate.yaw), cos(candidate.yaw), 0.0);
       const double normal_distance =
           fabs((toEigen(current_) - candidate.center).dot(normal));
-      ROS_WARN("[%s detector] candidate %d intersects the virtual "
-               "%.2f m cube at center-to-pane distance %.3f m; stopping the "
-               "mission spline now",
-               method_.c_str(), candidate.id, drone_collision_box_size_,
-               normal_distance);
+      ROS_WARN("[%s detector] candidate %d %s the virtual %.2f m cube "
+               "at center-to-pane distance %.3f m (braking guard %.3f m); "
+               "stopping the mission spline now",
+               method_.c_str(), candidate.id,
+               exact_cube_intersection ? "intersects" : "enters the stopping sweep of",
+               drone_collision_box_size_,
+               normal_distance, stopping_guard);
 
       // Take execution control first. Contact-based records one local cube;
       // proposed confirms and occupies the whole candidate in one request.
@@ -456,10 +594,6 @@ class Fig7GoalRunner {
       state_enter_time_ = ros::Time::now();
       ROS_WARN("[Fig7 proposed] candidate %d confirmed: stop and retreat",
                candidate_id);
-    } else if (!is_real_glass && inline_touch_active_) {
-      ROS_INFO("[proposed] candidate %d invalidated after crossing; "
-               "resume the mission from the measured state", candidate_id);
-      resumeMission();
     } else if (!is_real_glass) {
       ROS_INFO("[Fig7 proposed] candidate %d invalidated: continue to touch end",
                candidate_id);
@@ -510,48 +644,31 @@ class Fig7GoalRunner {
         ? std::max(lowest_touch_z,
                    std::min(highest_touch_z, current_.z))
         : candidate.center.z();
-    // This point is visualization-only in the inline implementation; it marks
-    // where time scaling begins and is never submitted as a planning target.
-    active_ready_ = {
-        candidate.center.x() + inline_touch_slowdown_distance_ * normal.x(),
-        candidate.center.y() + inline_touch_slowdown_distance_ * normal.y(),
-        touch_z};
+    active_ready_ = {candidate.center.x() + touch_ready_distance_ * normal.x(),
+                     candidate.center.y() + touch_ready_distance_ * normal.y(), touch_z};
     active_end_ = {candidate.center.x() - touch_end_distance_ * normal.x(),
                    candidate.center.y() - touch_end_distance_ * normal.y(), touch_z};
     active_touch_yaw_ = atan2(-normal.y(), -normal.x());
     active_candidate_id_ = candidate_id;
     active_result_received_ = false;
     active_result_is_glass_ = false;
-    inline_touch_active_ = true;
-    inline_touch_slowdown_requested_ = false;
-    inline_touch_plane_center_ = candidate.center;
-    inline_touch_normal_ = normal;
-
     std_msgs::Int32 selected;
     selected.data = candidate_id;
     active_candidate_pub_.publish(selected);
 
-    // Freeze mission replanning, but deliberately do not truncate or replace
-    // the B-spline that caused this detection.  The vehicle follows that exact
-    // spatial curve through the candidate.  traj_server only changes the rate
-    // at which the curve is traversed once the vehicle is close to the pane.
+    // Stop the mission spline first. After the measured vehicle state has
+    // settled, Fast-Planner generates a separate path to the ready point.
+    // This keeps the paper's plan -> ready -> touch -> map update sequence and
+    // avoids transferring the interrupted spline's velocity into the action.
     publishPlanningPause(true);
-    publishInlineTouchSlowdown(false);
-    state_ = EXECUTE_TOUCH;
+    std_msgs::Empty stop;
+    replan_pub_.publish(stop);
+    state_ = SETTLE_FOR_READY;
     state_enter_time_ = ros::Time::now();
     reached_since_ = ros::Time(0);
-    active_touch_timeout_ = 45.0;
-    ROS_INFO("[proposed] mission trajectory intersects candidate %d; keep the "
-             "same B-spline and start slowing %.2f m before the pane",
-             candidate_id, inline_touch_slowdown_distance_);
-  }
-
-  void publishInlineTouchSlowdown(const bool enabled) {
-    if (method_ != "proposed") return;
-    std_msgs::Bool message;
-    message.data = enabled;
-    inline_touch_slowdown_pub_.publish(message);
-    inline_touch_slowdown_requested_ = enabled;
+    ROS_INFO("[proposed] mission path intersects candidate %d; stop first, "
+             "then plan to touch-ready point (%.2f, %.2f, %.2f)",
+             candidate_id, active_ready_.x, active_ready_.y, active_ready_.z);
   }
 
   void publishTouchTrajectory() {
@@ -581,6 +698,30 @@ class Fig7GoalRunner {
              active_candidate_id_, touch_speed_, active_end_.z);
   }
 
+  void publishTouchAlignment() {
+    // Fast-Planner's waypoint callback consumes position only, so the ready
+    // goal quaternion cannot rotate the vehicle. Hand the settled ready pose
+    // to the direct executor and request a yaw-only minimum-jerk motion before
+    // any forward touch motion is allowed.
+    publishPlanningPause(true);
+    geometry_msgs::PoseStamped target;
+    target.header.frame_id = "world";
+    target.header.stamp = ros::Time::now();
+    target.pose.position.x = active_ready_.x;
+    target.pose.position.y = active_ready_.y;
+    target.pose.position.z = active_ready_.z;
+    target.pose.orientation.z = sin(0.5 * active_touch_yaw_);
+    target.pose.orientation.w = cos(0.5 * active_touch_yaw_);
+    touch_target_pub_.publish(target);
+
+    state_ = ALIGN_FOR_TOUCH;
+    state_enter_time_ = ros::Time::now();
+    reached_since_ = ros::Time(0);
+    ROS_INFO("[proposed] ready point reached; rotate in place from yaw %.2f "
+             "to pane-normal yaw %.2f before touching",
+             current_yaw_, active_touch_yaw_);
+  }
+
   void publishPlanningPause(const bool paused) {
     std_msgs::Bool message;
     message.data = paused;
@@ -588,6 +729,9 @@ class Fig7GoalRunner {
   }
 
   void beginPassiveRetreat(const int candidate_id) {
+    // Recovery keeps Fast-Planner paused until the new occupied patch is
+    // committed and the vehicle has separated from the pane.
+    publishContactApproachSlowdown(false, false, false);
     const CandidateSurface& candidate = candidates_.at(candidate_id);
     Eigen::Vector3d normal(-sin(candidate.yaw), cos(candidate.yaw), 0.0);
     const Eigen::Vector3d position = toEigen(current_);
@@ -630,8 +774,6 @@ class Fig7GoalRunner {
     // would briefly snap an unfinished touch to its endpoint before the
     // recovery callback arrives on the other ROS connection.
     // This is an execution recovery action, not an injected navigation target.
-    if (inline_touch_active_) publishInlineTouchSlowdown(false);
-    inline_touch_active_ = false;
     publishPlanningPause(true);
     std_msgs::Empty stop;
     replan_pub_.publish(stop);
@@ -661,7 +803,6 @@ class Fig7GoalRunner {
     std_msgs::Empty done;
     passive_retreat_done_pub_.publish(done);
     clearActiveCandidate();
-    inline_touch_active_ = false;
     state_ = FOLLOW_MISSION;
     state_enter_time_ = ros::Time::now();
     reached_since_ = ros::Time(0);
@@ -700,10 +841,7 @@ class Fig7GoalRunner {
   }
 
   void resumeMission() {
-    const bool was_inline_touch = inline_touch_active_;
-    if (was_inline_touch) publishInlineTouchSlowdown(false);
-    inline_touch_active_ = false;
-    if (method_ == "proposed" && !was_inline_touch) {
+    if (method_ == "proposed") {
       std_msgs::Empty touch_done;
       touch_done_pub_.publish(touch_done);
     }
@@ -727,14 +865,16 @@ class Fig7GoalRunner {
              targets_[current_target_].z);
   }
 
-  void publishPoseGoal(const Target& target, const std::string& label) {
+  void publishPoseGoal(const Target& target, const std::string& label,
+                       const double yaw = 0.0) {
     geometry_msgs::PoseStamped goal;
     goal.header.frame_id = "world";
     goal.header.stamp = ros::Time::now();
     goal.pose.position.x = target.x;
     goal.pose.position.y = target.y;
     goal.pose.position.z = target.z;
-    goal.pose.orientation.w = 1.0;
+    goal.pose.orientation.z = sin(0.5 * yaw);
+    goal.pose.orientation.w = cos(0.5 * yaw);
     goal_pub_.publish(goal);
 
     nav_msgs::Path planner_goal;
@@ -769,6 +909,20 @@ class Fig7GoalRunner {
 
   bool motionSettledFor(const double seconds) {
     if (current_speed_ > touch_handoff_speed_) {
+      reached_since_ = ros::Time(0);
+      return false;
+    }
+    if (reached_since_.isZero()) reached_since_ = ros::Time::now();
+    return (ros::Time::now() - reached_since_).toSec() >= seconds;
+  }
+
+  bool touchAlignedFor(const double seconds) {
+    const double yaw_error = fabs(atan2(sin(active_touch_yaw_ - current_yaw_),
+                                        cos(active_touch_yaw_ - current_yaw_)));
+    if (distance(current_, active_ready_) > touch_ready_tolerance_ ||
+        current_speed_ > touch_handoff_speed_ ||
+        yaw_error > touch_yaw_tolerance_ ||
+        fabs(current_yaw_rate_) > touch_yaw_rate_tolerance_) {
       reached_since_ = ros::Time(0);
       return false;
     }
@@ -846,6 +1000,7 @@ class Fig7GoalRunner {
   }
 
   void beginRouteReset() {
+    publishContactApproachSlowdown(false, false, false);
     sampled_start_ = routes_[current_target_].start;
     goal_sent_ = false;
     mission_path_.clear();
@@ -859,8 +1014,6 @@ class Fig7GoalRunner {
     route_reset_sent_ = false;
     route_reset_applied_ = false;
     route_map_ready_ = false;
-    if (inline_touch_active_) publishInlineTouchSlowdown(false);
-    inline_touch_active_ = false;
     clearActiveCandidate();
     publishPlanningPause(true);
     std_msgs::Empty stop;
@@ -915,8 +1068,7 @@ class Fig7GoalRunner {
   }
 
   void finishBenchmark() {
-    if (inline_touch_active_) publishInlineTouchSlowdown(false);
-    inline_touch_active_ = false;
+    publishContactApproachSlowdown(false, false, false);
     state_ = COMPLETE;
     // Explicitly hold the terminal position after the benchmark.  This keeps
     // completion independent of the last B-spline/controller timeout and
@@ -988,6 +1140,15 @@ class Fig7GoalRunner {
         publishMarkers();
         return;
       }
+      if (geometric_detector_enabled_ &&
+          geometric_collision_request_pub_.getNumSubscribers() == 0) {
+        ROS_ERROR_THROTTLE(
+            1.0,
+            "[%s] waiting for geometric map-commit subscriber; route held",
+            method_.c_str());
+        publishMarkers();
+        return;
+      }
       if (geometric_detector_enabled_ && !detector_candidates_logged_) {
         ROS_WARN_THROTTLE(1.0,
                           "[%s] waiting for real-glass geometry; route held",
@@ -1030,7 +1191,7 @@ class Fig7GoalRunner {
       // The FSM is still paused when the ready goal is stored. Unpausing then
       // forces GEN_NEW_TRAJ, whose start position and velocity come directly
       // from latest odometry instead of the interrupted mission spline.
-      publishPoseGoal(active_ready_, "touch ready");
+      publishPoseGoal(active_ready_, "touch ready", active_touch_yaw_);
       state_ = GO_TO_READY;
       state_enter_time_ = ros::Time::now();
       reached_since_ = ros::Time(0);
@@ -1040,23 +1201,22 @@ class Fig7GoalRunner {
     } else if (state_ == GO_TO_READY &&
                reachedForWithSpeed(active_ready_, touch_ready_tolerance_,
                                    touch_handoff_speed_, 0.35)) {
-      publishTouchTrajectory();
+      publishTouchAlignment();
       reached_since_ = ros::Time(0);
-    } else if (state_ == EXECUTE_TOUCH && inline_touch_active_) {
-      const double pane_separation =
-          (toEigen(current_) - inline_touch_plane_center_)
-              .dot(inline_touch_normal_);
-      if (!inline_touch_slowdown_requested_ &&
-          pane_separation <= inline_touch_slowdown_distance_) {
-        publishInlineTouchSlowdown(true);
-        ROS_INFO("[proposed] candidate %d is %.2f m ahead; smoothly reduce "
-                 "speed on the current mission trajectory",
-                 active_candidate_id_, std::max(0.0, pane_separation));
-      }
-      if ((ros::Time::now() - state_enter_time_).toSec() >
-          active_touch_timeout_) {
-        ROS_ERROR("[proposed] inline touch timed out; resume mission planning");
-        resumeMission();
+    } else if (state_ == ALIGN_FOR_TOUCH) {
+      if (touchAlignedFor(touch_handoff_stable_time_)) {
+        publishTouchTrajectory();
+        reached_since_ = ros::Time(0);
+      } else if ((ros::Time::now() - state_enter_time_).toSec() >
+                 touch_alignment_timeout_) {
+        const double yaw_error = fabs(atan2(
+            sin(active_touch_yaw_ - current_yaw_),
+            cos(active_touch_yaw_ - current_yaw_)));
+        ROS_WARN_THROTTLE(
+            2.0,
+            "[proposed] still aligning at ready point: yaw error %.3f rad, "
+            "yaw rate %.3f rad/s; touch remains inhibited",
+            yaw_error, current_yaw_rate_);
       }
     } else if (state_ == EXECUTE_TOUCH) {
       if (active_result_received_ && !active_result_is_glass_ &&
@@ -1072,7 +1232,7 @@ class Fig7GoalRunner {
                (ros::Time::now() - state_enter_time_).toSec() >= 0.40) {
       state_ = RETURN_TO_READY;
       reached_since_ = ros::Time(0);
-      publishPoseGoal(active_ready_, "touch retreat");
+      publishPoseGoal(active_ready_, "touch retreat", active_touch_yaw_);
     } else if (state_ == RETURN_TO_READY &&
                reachedFor(active_ready_, 0.35, 0.30)) {
       resumeMission();
@@ -1128,8 +1288,8 @@ class Fig7GoalRunner {
       case FOLLOW_MISSION: return "mission";
       case SETTLE_FOR_READY: return "touch braking";
       case GO_TO_READY: return "ready";
-      case EXECUTE_TOUCH:
-        return inline_touch_active_ ? "inline touch" : "touch";
+      case ALIGN_FOR_TOUCH: return "aligning";
+      case EXECUTE_TOUCH: return "touch";
       case STOP_AFTER_CONTACT: return "contact";
       case RETURN_TO_READY: return "retreat";
       case PASSIVE_RETREAT: return "passive retreat";
@@ -1285,7 +1445,7 @@ class Fig7GoalRunner {
 
   ros::NodeHandle nh_;
   ros::Publisher goal_pub_, planner_goal_pub_, bootstrap_cmd_pub_, touch_target_pub_;
-  ros::Publisher touch_done_pub_, inline_touch_slowdown_pub_;
+  ros::Publisher touch_done_pub_, contact_approach_slowdown_pub_;
   ros::Publisher route_reset_pub_, route_reset_done_pub_;
   ros::Publisher active_candidate_pub_, geometric_collision_request_pub_;
   ros::Publisher passive_retreat_target_pub_, passive_retreat_done_pub_;
@@ -1316,8 +1476,7 @@ class Fig7GoalRunner {
   Target passive_retreat_target_{0.0, 0.0, 1.0};
   Eigen::Vector3d passive_retreat_plane_center_ = Eigen::Vector3d::Zero();
   Eigen::Vector3d passive_retreat_normal_ = Eigen::Vector3d::UnitX();
-  Eigen::Vector3d inline_touch_plane_center_ = Eigen::Vector3d::Zero();
-  Eigen::Vector3d inline_touch_normal_ = Eigen::Vector3d::UnitX();
+  Eigen::Vector3d current_velocity_ = Eigen::Vector3d::Zero();
   size_t current_target_ = 0;
   int active_candidate_id_ = -1;
   int pending_passive_candidate_id_ = -1;
@@ -1330,20 +1489,26 @@ class Fig7GoalRunner {
   double goal_tolerance_ = 0.45;
   double touch_ready_distance_ = 1.0;
   double touch_end_distance_ = 1.0;
-  double touch_speed_ = 0.2;
-  double inline_touch_slowdown_distance_ = 1.5;
+  double touch_speed_ = 0.3;
   double touch_handoff_speed_ = 0.08;
   double touch_handoff_stable_time_ = 0.35;
   double touch_ready_tolerance_ = 0.12;
+  double touch_yaw_tolerance_ = 0.08;
+  double touch_yaw_rate_tolerance_ = 0.10;
+  double touch_alignment_timeout_ = 15.0;
   double passive_retreat_distance_ = 0.75;
-  double passive_retreat_speed_ = 0.12;
+  double passive_retreat_speed_ = 0.30;
   double passive_release_distance_ = 0.60;
   double passive_required_separation_ = 0.60;
   double passive_retreat_timeout_ = 15.0;
   double drone_collision_box_size_ = 1.0;
+  double collision_reaction_time_ = 0.08;
+  double collision_brake_acceleration_ = 0.80;
+  double collision_guard_max_ = 0.30;
   double active_touch_timeout_ = 20.0;
   double active_touch_yaw_ = 0.0;
   double current_yaw_ = 0.0;
+  double current_yaw_rate_ = 0.0;
   double current_speed_ = 0.0;
   double current_route_length_ = 0.0;
   double total_path_length_ = 0.0;
@@ -1362,8 +1527,8 @@ class Fig7GoalRunner {
   bool mission_path_pending_check_ = false;
   bool active_result_received_ = false;
   bool active_result_is_glass_ = false;
-  bool inline_touch_active_ = false;
-  bool inline_touch_slowdown_requested_ = false;
+  bool contact_approach_slowdown_active_ = false;
+  bool contact_approach_planner_paused_ = false;
   bool geometric_detector_enabled_ = false;
   bool detector_candidates_logged_ = false;
   bool route_reset_sent_ = false;

@@ -21,20 +21,20 @@
   <arg name="control_points_distance" default="0.5" />
   <arg name="optimization_control_point_bound" default="10.0" />
   <arg name="trajectory_fit_clearance" default="0.0" />
+  <arg name="reject_path_backtracking" default="false" />
   <arg name="use_waypoint_generator" default="true" />
   <arg name="max_contact_attempts" default="3" />
   <arg name="contact_patch_size" default="0.45" />
   <arg name="contact_safety_margin" default="0.25" />
   <!-- Direct normal-retreat override used by both contact strategies. -->
   <arg name="contact_recovery_enabled" default="false" />
-  <arg name="contact_recovery_speed" default="0.12" />
-  <arg name="active_touch_speed" default="0.20" />
-  <arg name="direct_motion_max_acc" default="0.40" />
-  <!-- Proposed-only execution-time scaling. This changes neither the A*
-       search nor the geometry/control points of the received B-spline. -->
-  <arg name="inline_touch_enabled" default="false" />
-  <arg name="inline_touch_slow_scale" default="0.25" />
-  <arg name="inline_touch_transition_duration" default="1.60" />
+  <arg name="contact_recovery_speed" default="0.30" />
+  <arg name="active_touch_speed" default="0.30" />
+  <arg name="active_touch_max_yaw_rate" default="0.60" />
+  <arg name="direct_motion_max_acc" default="0.80" />
+  <arg name="contact_approach_slowdown_enabled" default="false" />
+  <arg name="contact_approach_speed" default="0.30" />
+  <arg name="contact_approach_transition_duration" default="0.80" />
 
   <!-- main algorithm params -->
   <include file="$(find plan_manage)/launch/kino_algorithm.xml">
@@ -79,6 +79,8 @@
          stock non_contact planning pipeline. -->
     <arg name="contact_fit_fallback_enabled"
          value="$(arg contact_recovery_enabled)" />
+    <arg name="reject_path_backtracking"
+         value="$(arg reject_path_backtracking)" />
 
     <!-- 1: use 2D Nav Goal to select goal  -->
     <!-- 2: use global waypoints below  -->
@@ -115,14 +117,18 @@
            value="$(arg contact_recovery_speed)" type="double"/>
     <param name="active_touch/speed"
            value="$(arg active_touch_speed)" type="double"/>
+    <param name="active_touch/max_yaw_rate"
+           value="$(arg active_touch_max_yaw_rate)" type="double"/>
     <param name="direct_motion/max_acc"
            value="$(arg direct_motion_max_acc)" type="double"/>
-    <param name="inline_touch/enabled"
-           value="$(arg inline_touch_enabled)" type="bool"/>
-    <param name="inline_touch/slow_scale"
-           value="$(arg inline_touch_slow_scale)" type="double"/>
-    <param name="inline_touch/transition_duration"
-           value="$(arg inline_touch_transition_duration)" type="double"/>
+    <param name="contact_approach/enabled"
+           value="$(arg contact_approach_slowdown_enabled)" type="bool"/>
+    <param name="contact_approach/mission_max_speed"
+           value="$(arg max_vel)" type="double"/>
+    <param name="contact_approach/speed"
+           value="$(arg contact_approach_speed)" type="double"/>
+    <param name="contact_approach/transition_duration"
+           value="$(arg contact_approach_transition_duration)" type="double"/>
   </node>
 
   <node if="$(arg use_waypoint_generator)" pkg="waypoint_generator"

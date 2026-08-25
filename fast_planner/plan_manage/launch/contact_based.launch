@@ -1,10 +1,15 @@
 <launch>
   <arg name="map_seed" default="7"/>
   <arg name="route_id" default="0"/>
-  <!-- Passive execution stays slow so geometric detection, braking and
-       normal-direction recovery remain repeatable. -->
-  <arg name="max_vel" default="0.30"/>
-  <arg name="max_acc" default="0.35"/>
+  <!-- Mission constraints match non_contact and proposed. Only the passive
+       approach/contact handling differs between benchmark methods. -->
+  <arg name="max_vel" default="0.80"/>
+  <arg name="max_acc" default="0.80"/>
+  <arg name="contact_speed" default="0.30"/>
+  <!-- Begin passive-approach time scaling earlier so the 1 m virtual
+       collision box cannot reach the pane at full mission speed. -->
+  <arg name="touch_ready_distance" default="1.50"/>
+  <arg name="contact_recovery_speed" default="0.30"/>
   <arg name="max_contact_attempts" default="3"/>
   <arg name="drone_collision_box_size" default="1.00"/>
   <arg name="passive_retreat_distance" default="1.20"/>
@@ -15,15 +20,22 @@
     <arg name="route_id" value="$(arg route_id)"/>
     <arg name="max_vel" value="$(arg max_vel)"/>
     <arg name="max_acc" value="$(arg max_acc)"/>
+    <arg name="touch_ready_distance" value="$(arg touch_ready_distance)"/>
     <arg name="max_contact_attempts" value="$(arg max_contact_attempts)"/>
     <arg name="drone_collision_box_size" value="$(arg drone_collision_box_size)"/>
     <!-- Only this method lets traj_server override the mission spline with a
          straight, low-speed pane-normal recovery command. -->
     <arg name="contact_recovery_enabled" value="true"/>
-    <arg name="contact_recovery_speed" value="0.12"/>
+    <arg name="contact_recovery_speed"
+         value="$(arg contact_recovery_speed)"/>
+    <arg name="contact_approach_slowdown_enabled" value="true"/>
+    <arg name="contact_approach_speed" value="$(arg contact_speed)"/>
     <arg name="passive_retreat_distance"
          value="$(arg passive_retreat_distance)"/>
     <arg name="trajectory_fit_clearance"
          value="$(arg trajectory_fit_clearance)"/>
+    <!-- Reject collision-free spline fits that locally reverse along the
+         newly planned A* path after a passive contact. -->
+    <arg name="reject_path_backtracking" value="true"/>
   </include>
 </launch>

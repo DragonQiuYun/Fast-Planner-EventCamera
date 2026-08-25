@@ -73,23 +73,24 @@ bool command_published_ = false;
 // supplies a B-spline generated after the reset was acknowledged.
 bool route_reset_override_ = false;
 bool route_reset_waiting_for_new_plan_ = false;
-double contact_recovery_speed_ = 0.12;
-double active_touch_speed_ = 0.20;
-double direct_motion_max_acc_ = 0.40;
-// Proposed-only inline touch: preserve the received B-spline geometry and
-// slow its virtual clock with a C2 quintic scale transition near the pane.
-bool inline_touch_time_scaling_enabled_ = false;
-bool inline_touch_clock_active_ = false;
-bool inline_touch_slowdown_requested_ = false;
-double inline_touch_slow_scale_ = 0.25;
-double inline_touch_transition_duration_ = 1.60;
-double inline_touch_virtual_time_ = 0.0;
-double inline_touch_time_scale_ = 1.0;
-double inline_touch_scale_rate_ = 0.0;
-double inline_touch_transition_start_scale_ = 1.0;
-double inline_touch_transition_target_scale_ = 1.0;
-ros::Time inline_touch_last_wall_time_;
-ros::Time inline_touch_transition_start_time_;
+double contact_recovery_speed_ = 0.30;
+double active_touch_speed_ = 0.30;
+double active_touch_max_yaw_rate_ = 0.60;
+double direct_motion_max_acc_ = 0.80;
+bool contact_approach_scaling_enabled_ = false;
+bool mission_speed_clock_active_ = false;
+bool contact_slowdown_requested_ = false;
+double mission_max_speed_ = 0.80;
+double contact_approach_speed_ = 0.30;
+double contact_approach_slow_scale_ = 0.375;
+double contact_approach_transition_duration_ = 0.80;
+double mission_virtual_time_ = 0.0;
+double mission_time_scale_ = 1.0;
+double mission_scale_rate_ = 0.0;
+double mission_transition_start_scale_ = 1.0;
+double mission_transition_target_scale_ = 1.0;
+ros::Time mission_speed_last_wall_time_;
+ros::Time mission_transition_start_time_;
 ros::Time recovery_start_time_;
 ros::Time recovery_done_time_;
 ros::Time touch_done_time_;
@@ -219,6 +220,15 @@ void buildQuinticMotion(QuinticMotion& motion,
   double duration = std::max(
       0.8, 1.875 * (requested_target - p0).norm() /
                std::max(0.02, speed_limit));
+  // A yaw-only ready-pose alignment has almost no position displacement, so
+  // the translational duration above would collapse to 0.8 s. Bound the same
+  // minimum-jerk motion by its peak yaw rate as well; this produces a smooth,
+  // deliberate turn before the subsequent forward touch command.
+  const double yaw_distance =
+      fabs(atan2(sin(requested_yaw - yaw0), cos(requested_yaw - yaw0)));
+  duration = std::max(
+      duration,
+      1.875 * yaw_distance / std::max(0.05, active_touch_max_yaw_rate_));
 
   for (int iteration = 0; iteration < 8; ++iteration) {
     setQuinticCoefficients(p0, v0, a0, requested_target, duration,
@@ -301,92 +311,93 @@ void displayTrajWithColor(vector<Eigen::Vector3d> path, double resolution, Eigen
   ros::Duration(0.001).sleep();
 }
 
-void resetInlineTouchClock() {
-  inline_touch_clock_active_ = false;
-  inline_touch_slowdown_requested_ = false;
-  inline_touch_virtual_time_ = 0.0;
-  inline_touch_time_scale_ = 1.0;
-  inline_touch_scale_rate_ = 0.0;
-  inline_touch_transition_start_scale_ = 1.0;
-  inline_touch_transition_target_scale_ = 1.0;
-  inline_touch_last_wall_time_ = ros::Time(0);
-  inline_touch_transition_start_time_ = ros::Time(0);
+void resetMissionSpeedClock() {
+  mission_speed_clock_active_ = false;
+  contact_slowdown_requested_ = false;
+  mission_virtual_time_ = 0.0;
+  mission_time_scale_ = 1.0;
+  mission_scale_rate_ = 0.0;
+  mission_transition_start_scale_ = 1.0;
+  mission_transition_target_scale_ = 1.0;
+  mission_speed_last_wall_time_ = ros::Time(0);
+  mission_transition_start_time_ = ros::Time(0);
 }
 
-void evaluateInlineTouchScale(const ros::Time& now, double& scale,
-                              double& scale_rate) {
-  if (inline_touch_transition_start_time_.isZero() ||
-      inline_touch_transition_duration_ <= 1e-3) {
-    scale = inline_touch_transition_target_scale_;
+void evaluateMissionSpeedScale(const ros::Time& now, double& scale,
+                               double& scale_rate) {
+  if (mission_transition_start_time_.isZero() ||
+      contact_approach_transition_duration_ <= 1e-3) {
+    scale = mission_transition_target_scale_;
     scale_rate = 0.0;
     return;
   }
-  const double elapsed =
-      (now - inline_touch_transition_start_time_).toSec();
+  const double elapsed = (now - mission_transition_start_time_).toSec();
   const double u = std::max(
-      0.0, std::min(1.0, elapsed / inline_touch_transition_duration_));
+      0.0,
+      std::min(1.0, elapsed / contact_approach_transition_duration_));
   const double u2 = u * u;
   const double u3 = u2 * u;
   const double blend = 10.0 * u3 - 15.0 * u3 * u + 6.0 * u3 * u2;
   const double blend_rate =
       30.0 * u2 * (1.0 - u) * (1.0 - u) /
-      inline_touch_transition_duration_;
-  const double delta = inline_touch_transition_target_scale_ -
-                       inline_touch_transition_start_scale_;
-  scale = inline_touch_transition_start_scale_ + delta * blend;
+      contact_approach_transition_duration_;
+  const double delta = mission_transition_target_scale_ -
+                       mission_transition_start_scale_;
+  scale = mission_transition_start_scale_ + delta * blend;
   scale_rate = delta * blend_rate;
 }
 
-void updateInlineTouchClock(const ros::Time& now) {
-  if (!inline_touch_clock_active_) return;
-  double dt = (now - inline_touch_last_wall_time_).toSec();
+void updateMissionSpeedClock(const ros::Time& now) {
+  if (!mission_speed_clock_active_) return;
+  double dt = (now - mission_speed_last_wall_time_).toSec();
   dt = std::max(0.0, std::min(0.05, dt));
   double new_scale, new_scale_rate;
-  evaluateInlineTouchScale(now, new_scale, new_scale_rate);
-  inline_touch_virtual_time_ +=
-      0.5 * (inline_touch_time_scale_ + new_scale) * dt;
-  inline_touch_time_scale_ = new_scale;
-  inline_touch_scale_rate_ = new_scale_rate;
-  inline_touch_last_wall_time_ = now;
+  evaluateMissionSpeedScale(now, new_scale, new_scale_rate);
+  mission_virtual_time_ +=
+      0.5 * (mission_time_scale_ + new_scale) * dt;
+  mission_time_scale_ = new_scale;
+  mission_scale_rate_ = new_scale_rate;
+  mission_speed_last_wall_time_ = now;
 }
 
-void inlineTouchSlowdownCallback(const std_msgs::BoolConstPtr& msg) {
-  if (!inline_touch_time_scaling_enabled_) return;
+void contactApproachSlowdownCallback(const std_msgs::BoolConstPtr& msg) {
+  if (!contact_approach_scaling_enabled_) return;
   const ros::Time now = ros::Time::now();
 
-  if (!msg->data && !inline_touch_clock_active_) {
-    inline_touch_slowdown_requested_ = false;
+  if (!msg->data && !mission_speed_clock_active_) {
+    contact_slowdown_requested_ = false;
     return;
   }
   if (!receive_traj_ || recovery_override_ || active_touch_override_ ||
       route_reset_override_) {
     if (msg->data)
-      ROS_WARN_THROTTLE(1.0,
-                        "[inline touch] cannot slow without an active mission B-spline");
+      ROS_WARN_THROTTLE(
+          1.0,
+          "[contact approach] cannot slow without an active mission B-spline");
     return;
   }
 
-  if (!inline_touch_clock_active_) {
-    inline_touch_clock_active_ = true;
-    inline_touch_virtual_time_ = std::max(
+  if (!mission_speed_clock_active_) {
+    mission_speed_clock_active_ = true;
+    mission_virtual_time_ = std::max(
         0.0, std::min(traj_duration_, (now - start_time_).toSec()));
-    inline_touch_time_scale_ = 1.0;
-    inline_touch_scale_rate_ = 0.0;
-    inline_touch_last_wall_time_ = now;
+    mission_time_scale_ = 1.0;
+    mission_scale_rate_ = 0.0;
+    mission_speed_last_wall_time_ = now;
   } else {
-    updateInlineTouchClock(now);
+    updateMissionSpeedClock(now);
   }
 
-  if (inline_touch_slowdown_requested_ == msg->data) return;
-  inline_touch_slowdown_requested_ = msg->data;
-  inline_touch_transition_start_scale_ = inline_touch_time_scale_;
-  inline_touch_transition_target_scale_ =
-      msg->data ? inline_touch_slow_scale_ : 1.0;
-  inline_touch_transition_start_time_ = now;
-  ROS_INFO("[inline touch] mission B-spline time scale %.2f -> %.2f over %.2f s",
-           inline_touch_transition_start_scale_,
-           inline_touch_transition_target_scale_,
-           inline_touch_transition_duration_);
+  if (contact_slowdown_requested_ == msg->data) return;
+  contact_slowdown_requested_ = msg->data;
+  mission_transition_start_scale_ = mission_time_scale_;
+  mission_transition_target_scale_ =
+      msg->data ? contact_approach_slow_scale_ : 1.0;
+  mission_transition_start_time_ = now;
+  ROS_INFO("[contact approach] mission time scale %.2f -> %.2f over %.2f s",
+           mission_transition_start_scale_,
+           mission_transition_target_scale_,
+           contact_approach_transition_duration_);
 }
 
 void drawCmd(const Eigen::Vector3d& pos, const Eigen::Vector3d& vec, const int& id,
@@ -468,9 +479,10 @@ bool loadBspline(const plan_manage::BsplineConstPtr& msg) {
 
   traj_duration_ = traj_[0].getTimeSum();
 
-  // Every new plan starts with its native timing. Inline slowing is armed
-  // explicitly by proposed only after this exact spline approaches a pane.
-  resetInlineTouchClock();
+  // Every newly planned mission segment starts at its native timing. The
+  // contact runner arms low-speed execution again only when it approaches an
+  // unresolved candidate pane.
+  resetMissionSpeedClock();
 
   receive_traj_ = true;
   return true;
@@ -578,10 +590,9 @@ void recoveryTargetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
   double command_yaw, command_yaw_rate;
   currentCommandState(command_position, command_velocity,
                       command_acceleration, command_yaw, command_yaw_rate);
-  // The recovery polynomial starts from the last scaled command state. Once
-  // captured, the direct recovery owns execution and no mission time warp may
-  // leak into the post-contact plan.
-  resetInlineTouchClock();
+  // Capture the continuously scaled command state first, then transfer
+  // exclusive execution to the collision-recovery polynomial.
+  resetMissionSpeedClock();
   recovery_target_ << msg->pose.position.x, msg->pose.position.y,
       command_position.z();
 
@@ -687,7 +698,7 @@ void routeResetCallback(const geometry_msgs::PoseStampedConstPtr& msg) {
   touch_waiting_for_new_plan_ = false;
   route_reset_override_ = true;
   route_reset_waiting_for_new_plan_ = false;
-  resetInlineTouchClock();
+  resetMissionSpeedClock();
   traj_cmd_.clear();
   ROS_WARN("[routes] holding reset pose (%.2f, %.2f, %.2f)",
            route_reset_target_.x(), route_reset_target_.y(),
@@ -705,8 +716,8 @@ void replanCallback(std_msgs::Empty msg) {
   /* reset duration */
   const double time_out = 0.01;
   ros::Time time_now = ros::Time::now();
-  const double current_trajectory_time = inline_touch_clock_active_
-      ? inline_touch_virtual_time_
+  const double current_trajectory_time = mission_speed_clock_active_
+      ? mission_virtual_time_
       : (time_now - start_time_).toSec();
   double t_stop = current_trajectory_time + time_out;
   traj_duration_ = min(t_stop, traj_duration_);
@@ -744,14 +755,14 @@ void cmdCallback(const ros::TimerEvent& e) {
 
   ros::Time time_now = ros::Time::now();
   double t_cur = (time_now - start_time_).toSec();
-  double mission_time_scale = 1.0;
-  double mission_scale_rate = 0.0;
-  if (inline_touch_clock_active_ && !route_reset_override_ &&
+  double execution_time_scale = 1.0;
+  double execution_scale_rate = 0.0;
+  if (mission_speed_clock_active_ && !route_reset_override_ &&
       !recovery_override_ && !active_touch_override_) {
-    updateInlineTouchClock(time_now);
-    t_cur = inline_touch_virtual_time_;
-    mission_time_scale = inline_touch_time_scale_;
-    mission_scale_rate = inline_touch_scale_rate_;
+    updateMissionSpeedClock(time_now);
+    t_cur = mission_virtual_time_;
+    execution_time_scale = mission_time_scale_;
+    execution_scale_rate = mission_scale_rate_;
   }
 
   Eigen::Vector3d pos, vel, acc, pos_f;
@@ -803,14 +814,13 @@ void cmdCallback(const ros::TimerEvent& e) {
         traj_[1].evaluateDeBoorT(t_cur);
     const Eigen::Vector3d nominal_acceleration =
         traj_[2].evaluateDeBoorT(t_cur);
-    // Chain rule for p(tau(t)): geometry is bit-for-bit the same B-spline;
-    // only its virtual clock tau changes.  Including d(scale)/dt keeps the
-    // commanded acceleration continuous during the quintic speed transition.
-    vel = nominal_velocity * mission_time_scale;
-    acc = nominal_acceleration * mission_time_scale * mission_time_scale +
-          nominal_velocity * mission_scale_rate;
+    // Chain rule for p(tau(t)): the B-spline geometry is unchanged. Only its
+    // execution clock slows as contact_based approaches a candidate pane.
+    vel = nominal_velocity * execution_time_scale;
+    acc = nominal_acceleration * execution_time_scale * execution_time_scale +
+          nominal_velocity * execution_scale_rate;
     yaw = traj_[3].evaluateDeBoorT(t_cur)[0];
-    yawdot = traj_[4].evaluateDeBoorT(t_cur)[0] * mission_time_scale;
+    yawdot = traj_[4].evaluateDeBoorT(t_cur)[0] * execution_time_scale;
 
     double tf = min(traj_duration_, t_cur + 2.0);
     pos_f = traj_[0].evaluateDeBoorT(tf);
@@ -893,25 +903,33 @@ int main(int argc, char** argv) {
       "/route/reset_done", 1, routeResetDoneCallback);
 
   nh.param("contact_recovery/enabled", contact_recovery_enabled_, false);
-  nh.param("contact_recovery/speed", contact_recovery_speed_, 0.12);
-  nh.param("active_touch/speed", active_touch_speed_, 0.20);
-  nh.param("direct_motion/max_acc", direct_motion_max_acc_, 0.40);
-  nh.param("inline_touch/enabled", inline_touch_time_scaling_enabled_, false);
-  nh.param("inline_touch/slow_scale", inline_touch_slow_scale_, 0.25);
-  nh.param("inline_touch/transition_duration",
-           inline_touch_transition_duration_, 1.60);
+  nh.param("contact_recovery/speed", contact_recovery_speed_, 0.30);
+  nh.param("active_touch/speed", active_touch_speed_, 0.30);
+  nh.param("active_touch/max_yaw_rate", active_touch_max_yaw_rate_, 0.60);
+  nh.param("direct_motion/max_acc", direct_motion_max_acc_, 0.80);
+  nh.param("contact_approach/enabled",
+           contact_approach_scaling_enabled_, false);
+  nh.param("contact_approach/mission_max_speed", mission_max_speed_, 0.80);
+  nh.param("contact_approach/speed", contact_approach_speed_, 0.30);
+  nh.param("contact_approach/transition_duration",
+           contact_approach_transition_duration_, 0.80);
   contact_recovery_speed_ = std::max(0.02, contact_recovery_speed_);
   active_touch_speed_ = std::max(0.02, active_touch_speed_);
+  active_touch_max_yaw_rate_ = std::max(0.05, active_touch_max_yaw_rate_);
   direct_motion_max_acc_ = std::max(0.05, direct_motion_max_acc_);
-  inline_touch_slow_scale_ =
-      std::max(0.05, std::min(1.0, inline_touch_slow_scale_));
-  inline_touch_transition_duration_ =
-      std::max(0.20, inline_touch_transition_duration_);
+  mission_max_speed_ = std::max(0.05, mission_max_speed_);
+  contact_approach_speed_ =
+      std::max(0.02, std::min(mission_max_speed_, contact_approach_speed_));
+  contact_approach_slow_scale_ =
+      std::max(0.05, std::min(1.0,
+          contact_approach_speed_ / mission_max_speed_));
+  contact_approach_transition_duration_ =
+      std::max(0.20, contact_approach_transition_duration_);
   ros::Subscriber recovery_target_sub;
   ros::Subscriber recovery_done_sub;
   ros::Subscriber active_touch_target_sub;
   ros::Subscriber active_touch_done_sub;
-  ros::Subscriber inline_touch_slowdown_sub;
+  ros::Subscriber contact_approach_slowdown_sub;
   if (contact_recovery_enabled_) {
     recovery_target_sub = node.subscribe(
         "/collision_recovery/retreat_target", 1, recoveryTargetCallback);
@@ -923,12 +941,14 @@ int main(int argc, char** argv) {
         "/active_touch/done", 1, activeTouchDoneCallback);
     ROS_WARN("[collision recovery] traj_server direct override enabled");
   }
-  if (inline_touch_time_scaling_enabled_) {
-    inline_touch_slowdown_sub = node.subscribe(
-        "/active_touch/slowdown", 1, inlineTouchSlowdownCallback);
-    ROS_WARN("[inline touch] proposed-only B-spline time scaling enabled "
-             "(slow scale %.2f, transition %.2f s)",
-             inline_touch_slow_scale_, inline_touch_transition_duration_);
+  if (contact_approach_scaling_enabled_) {
+    contact_approach_slowdown_sub = node.subscribe(
+        "/contact_based/slowdown", 1, contactApproachSlowdownCallback);
+    ROS_WARN("[contact approach] slowdown enabled: mission %.2f m/s -> "
+             "contact %.2f m/s (scale %.3f, transition %.2f s)",
+             mission_max_speed_, contact_approach_speed_,
+             contact_approach_slow_scale_,
+             contact_approach_transition_duration_);
   }
 
   cmd_vis_pub = node.advertise<visualization_msgs::Marker>("planning/position_cmd_vis", 10);
